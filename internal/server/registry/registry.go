@@ -27,7 +27,8 @@ type Tunnel struct {
 	Token       string      // Secret auth token to verify ownership on reconnect
 	State       TunnelState // ACTIVE or GRACE_PERIOD
 	CreatedAt   time.Time
-	GraceExpiry time.Time   // The timestamp when the reservation expires
+	GraceExpiry time.Time // The timestamp when the reservation expires
+	BasicAuth   string    // Optional "username:password" required from public visitors
 }
 
 // Registry holds all registered tunnels safely across multiple goroutines.
@@ -84,6 +85,16 @@ func (r *Registry) Register(subdomain string, session *yamux.Session, addr strin
 		"client_addr", addr,
 	)
 	return nil
+}
+
+// SetBasicAuth stores optional "username:password" visitor credentials on a registered tunnel.
+func (r *Registry) SetBasicAuth(subdomain, creds string) {
+	r.mu.Lock() // Exclusive write lock because we're modifying a shared map entry
+	defer r.mu.Unlock()
+
+	if tunnel, ok := r.tunnels[subdomain]; ok {
+		tunnel.BasicAuth = creds
+	}
 }
 
 // Get finds an active tunnel by its subdomain. If tunnel is in grace period or doesn't exist, returns false.

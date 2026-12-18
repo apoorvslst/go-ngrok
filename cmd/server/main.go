@@ -1,66 +1,96 @@
 package main
 
 import (
-	"context"
-	"log/slog"
-	"net/http"
+	"context"  // Coordinates clean shutdown signals across background goroutines
+	"errors"   // Checks for expected http.ErrServerClosed during graceful shutdown
+	"log/slog" // Structured logger
+	"net/http" // Standard HTTP server errors
 	"os"
-	"os/signal"
-	"time"
+	"time" // Shutdown drain timeouts and cleaner ticker interval
 
 	"github.com/apoorvslst/go-ngrok/internal/config"
 	"github.com/apoorvslst/go-ngrok/internal/server"
 	"github.com/apoorvslst/go-ngrok/internal/server/httpserver"
+	"github.com/apoorvslst/go-ngrok/internal/server/lifecycle"
 	"github.com/apoorvslst/go-ngrok/internal/server/registry"
+	"github.com/apoorvslst/go-ngrok/internal/store"
 )
 
 const (
 	AuthToken   = "dev-secret-token"
+	AdminToken  = "dev-admin-token"
 	DomainRoot  = "tunnel.dev"
 	ControlAddr = ":9000"
 	PublicAddr  = ":8080"
+	AdminAddr   = ":9090"
 )
 
-// Server ke main.go mein hardcoded token aur domain root pass
 func main() {
 	config.SetupLogger(true)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 
-	// 1. In-Memory Registry (shared between both listeners)
+	// Root context used to notify background workers (Control Listener & Cleaner) to stop.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Initialize Auth & Session Store:
+	//    If TUNNEL_POSTGRES_DSN is set, connect to PostgreSQL; otherwise use MemoryStore
+	//    seeded with the default local dev token so local runs work with zero setup.
+	var authStore store.Store
+	if dsn := os.Getenv("TUNNEL_POSTGRES_DSN"); dsn != "" {
+		pgStore, err := store.NewPostgresStore(ctx, dsn)
+		if err != nil {
+			slog.Error("failed to connect to postgres", "err", err)
+			os.Exit(1)
+		}
+		defer pgStore.Close()
+		authStore = pgStore
+		slog.Info("connected to PostgreSQL auth & session store")
+	} else {
+		mem := store.NewMemoryStore()
+		_, _ = mem.SeedStaticToken("dev@local", AuthToken)
+		authStore = mem
+		slog.Info("using in-memory auth store (set TUNNEL_POSTGRES_DSN for Postgres)")
+	}
+
+	// 2. In-Memory Registry (shared between Control :9000, Public :8080, and Admin :9090)
 	reg := registry.NewRegistry()
 
-	// 2. Start Grace Period Background Cleaner (runs every 5 seconds)
+	// 3. Start Grace Period Background Cleaner (runs every 5s to release expired subdomains)
 	go reg.StartCleaner(ctx, 5*time.Second)
 
-	// 3. Start Public HTTP Listener (:8080) in background goroutine
+	// 4. Start Public HTTP Server (:8080) in a background goroutine
+	publicSrv := httpserver.NewPublicServer(PublicAddr, reg, DomainRoot)
 	go func() {
-		if err := httpserver.StartPublicListener(PublicAddr, reg, DomainRoot); err != nil && err != http.ErrServerClosed {
+		slog.Info("public HTTP listener starting", "addr", PublicAddr)
+		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("public listener failed", "err", err)
 		}
 	}()
 
-	// 4. Start Control Listener (:9000) for client connections
-	slog.Info("starting control server", "addr", ControlAddr)
-	err := server.StartListener(ctx, ControlAddr, AuthToken, DomainRoot, reg)
-	if err != nil {
-		slog.Error("error starting control server", "err", err)
-	}
+	// 5. Start Private Admin Server (:9090) for /metrics, /healthz, /readyz, /debug/pprof/
+	adminSrv := httpserver.NewAdminServer(AdminAddr, reg, AdminToken)
+	go func() {
+		slog.Info("admin observability listener starting", "addr", AdminAddr)
+		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("admin listener failed", "err", err)
+		}
+	}()
+
+	// 6. Start Control Listener (:9000) for developer laptop connections in a background goroutine
+	go func() {
+		slog.Info("starting control server", "addr", ControlAddr)
+		if err := server.StartListener(ctx, ControlAddr, authStore, DomainRoot, reg); err != nil {
+			slog.Error("control server stopped with error", "err", err)
+		}
+	}()
+
+	// 7. Pause here until Ctrl+C (SIGINT) or Docker stop (SIGTERM) arrives.
+	lifecycle.WaitForSignal()
+
+	// 8. Graceful Teardown: stop control listener & drain active HTTP requests cleanly.
+	cancel()
+	_ = lifecycle.ShutdownHTTP(publicSrv, 5*time.Second)
+	_ = lifecycle.ShutdownHTTP(adminSrv, 2*time.Second)
+
+	slog.Info("tunnel server exited cleanly")
 }
-
-/*
- 💡 Real-World Flow Example: Two-Listener Server Architecture
-
- 1. main() creates a single shared Registry:
-    - Thread-safe mapping of subdomain -> live Yamux session.
-    - Runs a background cleaner to expire old grace-period reservations.
-
- 2. Goroutine 1: Public HTTP Listener (:8080)
-    - Internet visitors, web browsers, and webhooks arrive here.
-    - Extracts subdomain from Host header and looks up active tunnel in Registry.
-
- 3. Goroutine 2: Control Listener (:9000)
-    - Developer laptops (CLI clients) connect here.
-    - Authenticates handshake, wraps connection in Yamux, and registers the subdomain.
-    - When client disconnects, holds the subdomain in Grace Period so it can't be hijacked.
-*/

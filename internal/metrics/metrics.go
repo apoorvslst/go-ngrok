@@ -1,7 +1,10 @@
 package metrics
 
 import (
+	"bufio"  // Returned by http.Hijacker for any pre-buffered request bytes
+	"errors" // Returned if the wrapped ResponseWriter doesn't support Hijack
 	"fmt"
+	"net" // Raw TCP connection type returned by Hijack
 	"net/http"
 	"strconv"
 	"time"
@@ -77,6 +80,25 @@ func (rw *ResponseWriterWrapper) Write(b []byte) (int, error) {
 	n, err := rw.ResponseWriter.Write(b) // 1. send to client first
 	rw.BytesWritten += int64(n)          // 2. count how many bytes actually sent
 	return n, err
+}
+
+// Hijack delegates raw socket takeover to the inner ResponseWriter so WebSocket
+// upgrades (101 Switching Protocols) still work through our metrics wrapper.
+func (rw *ResponseWriterWrapper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := rw.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not implement http.Hijacker")
+	}
+	rw.StatusCode = http.StatusSwitchingProtocols
+	return h.Hijack()
+}
+
+// Flush delegates immediate buffer flushing to the inner ResponseWriter so
+// streaming responses (SSE / chunked output) are sent to visitors without delay.
+func (rw *ResponseWriterWrapper) Flush() {
+	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // InstrumentHandler records metrics for a completed HTTP request.

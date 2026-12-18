@@ -27,15 +27,20 @@ type HelloMessage struct {
 	DesiredSubdomain string      `json:"desired_subdomain"`
 	ClientVersion    string      `json:"client_version"`
 	OSPlatform       string      `json:"os_platform"`
+	// BasicAuth optionally protects the public tunnel URL with "username:password"
+	// (`omitempty` ensures old clients that don't send it remain 100% compatible).
+	BasicAuth string `json:"basic_auth,omitempty"`
 }
 
 // AuthResponseMessage is the server's handshake decision.
 type AuthResponseMessage struct {
-	Type         MessageType `json:"type"`
-	Success      bool        `json:"success"`
-	AssignedURL  string      `json:"assigned_url,omitempty"`
-	ErrorMessage string      `json:"error_message,omitempty"`
-	ServerTime   int64       `json:"server_time"`
+	Type              MessageType `json:"type"`
+	Success           bool        `json:"success"`
+	AssignedURL       string      `json:"assigned_url,omitempty"`
+	AssignedSubdomain string      `json:"assigned_subdomain,omitempty"` // Useful when client left subdomain blank
+	ErrorMessage      string      `json:"error_message,omitempty"`
+	Fatal             bool        `json:"fatal,omitempty"` // True for permanent rejections (bad token, subdomain owned)
+	ServerTime        int64       `json:"server_time"`
 }
 
 // PingPongMessage represents heartbeat telemetry.
