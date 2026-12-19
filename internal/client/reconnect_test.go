@@ -86,6 +86,32 @@ func TestRetryWithBackoff_ContextCancellation(t *testing.T) {
 	}
 }
 
+// 5. Permanent/fatal errors (bad token, owned subdomain) must abort on attempt #1 without sleeping
+func TestRetryWithBackoff_AbortsOnPermanentError(t *testing.T) {
+	cfg := client.BackoffConfig{
+		BaseDelay:  1 * time.Second,
+		MaxDelay:   5 * time.Second,
+		MaxRetries: 0, // unlimited retries normally
+	}
+
+	attempts := 0
+	start := time.Now()
+	err := client.RetryWithBackoff(context.Background(), cfg, "handshake", func() error {
+		attempts++
+		return client.NewPermanentError(errors.New("invalid token"))
+	})
+
+	if !errors.Is(err, client.ErrPermanent) {
+		t.Fatalf("expected ErrPermanent, got %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected exactly 1 attempt on permanent error, got %d", attempts)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected immediate abort without backoff sleep, took %s", time.Since(start))
+	}
+}
+
 // 4. Max retries hit hone par ruk jana chahiye
 func TestRetryWithBackoff_MaxRetries(t *testing.T) {
 	ctx := context.Background()

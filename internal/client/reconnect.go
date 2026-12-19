@@ -15,11 +15,25 @@ jitterdelay =random(0,CalculatedWait)
 package client
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/rand"
-	 "time"
+	"time"
 )
+
+// ErrPermanent marks errors that must NOT be retried (e.g. invalid/revoked API token
+// or subdomain owned by another user).
+var ErrPermanent = errors.New("permanent error")
+
+// NewPermanentError wraps err with ErrPermanent so RetryWithBackoff exits immediately.
+func NewPermanentError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %v", ErrPermanent, err)
+}
 // BackoffConfig controls retry parameters.
 type BackoffConfig struct{
 	BaseDelay time.Duration   // 1*time.Second
@@ -33,6 +47,9 @@ func RetryWithBackoff(ctx context.Context,cfg BackoffConfig,opName string,op fun
 		err:=op()
 		if err== nil{
 			return nil
+		}
+		if errors.Is(err, ErrPermanent) {
+			return err // Fatal rejection (e.g. bad token) — do not spin in backoff loop
 		}
 // Agar user ne Ctrl+C daba diya hai toh retry loop band karo
 		if ctx.Err()!=nil{

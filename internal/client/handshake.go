@@ -37,7 +37,11 @@ func PerformClientHandshake(conn net.Conn, token string, subdomain string) (*pro
 
 	// 5. Check karo server ne allow kiya ya reject
 	if !resp.Success {
-		return nil, fmt.Errorf("server rejected authentication: %s", resp.ErrorMessage)
+		err := fmt.Errorf("server rejected authentication: %s", resp.ErrorMessage)
+		if resp.Fatal {
+			return nil, NewPermanentError(err) // Bad token or owned subdomain -> abort immediately
+		}
+		return nil, err
 	}
 
 	return resp, nil
