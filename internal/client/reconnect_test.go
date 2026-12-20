@@ -11,7 +11,7 @@ import (
 	"errors"
 	"testing"
 	"time"
-
+	"fmt"
 	"github.com/apoorvslst/go-ngrok/internal/client"
 )
 
@@ -106,5 +106,30 @@ func TestRetryWithBackoff_MaxRetries(t *testing.T) {
 	}
 	if attempts != 3 {
 		t.Errorf("expected exactly 3 attempts, got: %d", attempts)
+	}
+}
+func TestRetryWithBackoff_PermanentError(t *testing.T) {
+	cfg := client.BackoffConfig{
+		BaseDelay:  2 * time.Second,
+		MaxDelay:   10 * time.Second,
+		MaxRetries: 5,
+	}
+
+	attempts := 0
+	start := time.Now()
+
+	err := client.RetryWithBackoff(context.Background(), cfg, "auth-op", func() error {
+		attempts++
+		return fmt.Errorf("%w: invalid token", client.ErrPermanent)
+	})
+
+	if !errors.Is(err, client.ErrPermanent) {
+		t.Fatalf("expected ErrPermanent, got %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("expected immediate abort on attempt 1, got %d attempts", attempts)
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Errorf("expected zero backoff sleep on permanent error, took %v", time.Since(start))
 	}
 }
