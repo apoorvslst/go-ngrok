@@ -33,8 +33,17 @@ type Tunnel struct {
 
 // Registry holds all registered tunnels safely across multiple goroutines.
 type Registry struct {
-	mu      sync.RWMutex
-	tunnels map[string]*Tunnel
+	mu       sync.RWMutex
+	tunnels  map[string]*Tunnel
+	onExpire func(subdomain string) // Optional hook invoked when StartCleaner evicts an expired tunnel
+}
+
+// SetOnExpire registers a callback fired whenever StartCleaner permanently removes
+// an expired tunnel (used to evict per-subdomain rate-limiter buckets & semaphores).
+func (r *Registry) SetOnExpire(fn func(subdomain string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onExpire = fn
 }
 
 // NewRegistry creates a new, empty in-memory registry.
@@ -185,15 +194,25 @@ func (r *Registry) StartCleaner(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			var expired []string
 			r.mu.Lock()
 			now := time.Now()
 			for sub, tunnel := range r.tunnels {
 				if tunnel.State == StateGracePeriod && now.After(tunnel.GraceExpiry) {
 					delete(r.tunnels, sub)
+					expired = append(expired, sub)
 					slog.Info("grace period expired, subdomain permanently released", "subdomain", sub)
 				}
 			}
+			cb := r.onExpire
 			r.mu.Unlock()
+
+			// Fire eviction callbacks outside the registry lock to prevent AB-BA deadlocks.
+			if cb != nil {
+				for _, sub := range expired {
+					cb(sub)
+				}
+			}
 		}
 	}
 }

@@ -18,8 +18,11 @@ func NewYamuxServerSession(conn net.Conn) (*yamux.Session, error) {
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = 15 * time.Second
 
-	// 3. Set a timeout for writing frames to the network pipe
+	// 3. Set a timeout for writing frames to the network pipe and widen Yamux
+	//    backlog/windows so 1,000+ concurrent streams don't hit the 256-stream default ceiling.
 	cfg.ConnectionWriteTimeout = 10 * time.Second
+	cfg.AcceptBacklog = 1024
+	cfg.MaxStreamWindowSize = 512 * 1024
 
 	// 4. Wrap the raw TCP socket into a Yamux server multiplexer
 	session, err := yamux.Server(conn, cfg)

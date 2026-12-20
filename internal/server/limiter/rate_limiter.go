@@ -102,3 +102,11 @@ func (rl *RateLimiter) AllowKey(key string) bool {
 
 	return bucket.Allow()
 }
+
+// EvictKey removes a subdomain/IP bucket when its tunnel expires so long-running
+// servers do not accumulate unbounded map entries in RAM.
+func (rl *RateLimiter) EvictKey(key string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	delete(rl.buckets, key)
+}

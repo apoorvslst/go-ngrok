@@ -12,6 +12,7 @@ import (
 	"github.com/apoorvslst/go-ngrok/internal/server"
 	"github.com/apoorvslst/go-ngrok/internal/server/httpserver"
 	"github.com/apoorvslst/go-ngrok/internal/server/lifecycle"
+	"github.com/apoorvslst/go-ngrok/internal/server/proxy"
 	"github.com/apoorvslst/go-ngrok/internal/server/registry"
 	"github.com/apoorvslst/go-ngrok/internal/store"
 )
@@ -48,8 +49,14 @@ func main() {
 	reg := registry.NewRegistry()
 	go reg.StartCleaner(ctx, 5*time.Second)
 
-	// 4. Start Public HTTP Server (:8080)
-	publicSrv := httpserver.NewPublicServer(cfg.PublicAddr, reg, cfg.DomainRoot)
+	// 4. Start Public HTTP Server (:8080) with configurable rate & stream limits
+	proxyCfg := proxy.ProxyConfig{
+		MaxStreams:  cfg.MaxStreams,
+		RateLimit:   cfg.RateLimit,
+		RateBurst:   cfg.RateBurst,
+		GracePeriod: cfg.GracePeriod,
+	}
+	publicSrv := httpserver.NewPublicServerWithConfig(cfg.PublicAddr, reg, cfg.DomainRoot, proxyCfg)
 	go func() {
 		slog.Info("public HTTP listener starting", "addr", cfg.PublicAddr)
 		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -16,42 +16,106 @@ import (
 	"github.com/apoorvslst/go-ngrok/internal/server/router"     // Extracts subdomain from HTTP Host header
 )
 
-var (
-	// defaultRateLimiter allows bursts up to 100 requests and refills 50 requests/sec per subdomain.
-	defaultRateLimiter = limiter.NewRateLimiter(100.0, 50.0)
+// ProxyConfig configures per-tunnel concurrency limits, rate limits, and grace periods.
+type ProxyConfig struct {
+	MaxStreams  int
+	RateLimit   float64
+	RateBurst   float64
+	GracePeriod time.Duration
+}
 
-	// semaphores caches one StreamSemaphore per subdomain, guarded by an RWMutex.
-	semaphoresMu sync.RWMutex
-	semaphores   = make(map[string]*StreamSemaphore)
-)
+// DefaultProxyConfig returns safe production defaults.
+func DefaultProxyConfig() ProxyConfig {
+	return ProxyConfig{
+		MaxStreams:  100,
+		RateLimit:   50.0,
+		RateBurst:   100.0,
+		GracePeriod: 45 * time.Second,
+	}
+}
 
-// GetTunnelSemaphore returns or creates a StreamSemaphore for the given subdomain
-// using double-checked locking (fast read lock first, write lock only if missing).
+// TunnelProxy handles visitor HTTP + WebSocket requests, owning its own
+// rate limiter and per-tunnel semaphore map so stale keys can be evicted cleanly.
+type TunnelProxy struct {
+	reg        *registry.Registry
+	rootDomain string
+	cfg        ProxyConfig
+	limiter    *limiter.RateLimiter
+
+	semMu      sync.RWMutex
+	semaphores map[string]*StreamSemaphore
+}
+
+// Shared default proxy instance for backwards-compatible GetTunnelSemaphore() test helper.
+var defaultProxyForTests = NewTunnelProxyWithConfig(nil, "", DefaultProxyConfig())
+
+// GetTunnelSemaphore returns or creates a StreamSemaphore on the default proxy instance.
 func GetTunnelSemaphore(subdomain string, maxConcurrent int) *StreamSemaphore {
-	semaphoresMu.RLock()                        // Fast read lock: check if semaphore already exists
-	sem, exists := semaphores[subdomain]
-	semaphoresMu.RUnlock()
+	return defaultProxyForTests.getSemaphore(subdomain, maxConcurrent)
+}
+
+// NewTunnelProxyWithConfig constructs a configured TunnelProxy.
+func NewTunnelProxyWithConfig(reg *registry.Registry, rootDomain string, cfg ProxyConfig) *TunnelProxy {
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = 100
+	}
+	if cfg.RateBurst <= 0 {
+		cfg.RateBurst = 100
+	}
+	if cfg.RateLimit <= 0 {
+		cfg.RateLimit = 50
+	}
+	if cfg.GracePeriod <= 0 {
+		cfg.GracePeriod = 45 * time.Second
+	}
+	return &TunnelProxy{
+		reg:        reg,
+		rootDomain: rootDomain,
+		cfg:        cfg,
+		limiter:    limiter.NewRateLimiter(cfg.RateBurst, cfg.RateLimit),
+		semaphores: make(map[string]*StreamSemaphore),
+	}
+}
+
+// NewTunnelProxy creates an HTTP + WebSocket handler with default ProxyConfig.
+func NewTunnelProxy(reg *registry.Registry, rootDomain string) http.Handler {
+	tp := NewTunnelProxyWithConfig(reg, rootDomain, DefaultProxyConfig())
+	tp.semaphores = defaultProxyForTests.semaphores
+	return tp
+}
+
+func (tp *TunnelProxy) getSemaphore(subdomain string, maxConcurrent int) *StreamSemaphore {
+	tp.semMu.RLock()
+	sem, exists := tp.semaphores[subdomain]
+	tp.semMu.RUnlock()
 	if exists {
 		return sem
 	}
 
-	semaphoresMu.Lock()                         // Exclusive write lock to create it safely
-	defer semaphoresMu.Unlock()
-	sem, exists = semaphores[subdomain]         // Re-check in case another goroutine created it while we waited
+	tp.semMu.Lock()
+	defer tp.semMu.Unlock()
+	sem, exists = tp.semaphores[subdomain]
 	if !exists {
-		sem = NewStreamSemaphore(maxConcurrent) // Create 0-byte chan struct{} semaphore
-		semaphores[subdomain] = sem
+		sem = NewStreamSemaphore(maxConcurrent)
+		tp.semaphores[subdomain] = sem
 	}
 	return sem
+}
+
+// EvictTunnel removes cached rate-limiter buckets and semaphores when a tunnel expires,
+// preventing unbounded RAM growth on long-running servers.
+func (tp *TunnelProxy) EvictTunnel(subdomain string) {
+	tp.limiter.EvictKey(subdomain)
+	tp.semMu.Lock()
+	delete(tp.semaphores, subdomain)
+	tp.semMu.Unlock()
 }
 
 // injectForwardedHeaders stamps standard proxy headers onto req before forwarding
 // down the Yamux stream so the developer's local app knows the real visitor IP,
 // original public Host, and whether the visitor arrived over HTTPS.
 func injectForwardedHeaders(req *http.Request, incoming *http.Request) {
-	// 1. Extract real visitor IP (strip ":port" from RemoteAddr like "203.0.113.5:54321")
 	if clientIP, _, err := net.SplitHostPort(incoming.RemoteAddr); err == nil && clientIP != "" {
-		// If Caddy/load balancer already set X-Forwarded-For, append instead of overwriting
 		if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
 			req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
 		} else {
@@ -62,148 +126,140 @@ func injectForwardedHeaders(req *http.Request, incoming *http.Request) {
 		}
 	}
 
-	// 2. Preserve HTTPS protocol if visitor hit TLS directly or Caddy set X-Forwarded-Proto
 	if incoming.TLS != nil || incoming.Header.Get("X-Forwarded-Proto") == "https" {
 		req.Header.Set("X-Forwarded-Proto", "https")
 	} else if req.Header.Get("X-Forwarded-Proto") == "" {
 		req.Header.Set("X-Forwarded-Proto", "http")
 	}
 
-	// 3. Preserve original public Host (e.g. "apoorv.tunnel.dev:8080") even if the
-	// client forwarder later rewrites Host to "localhost:5173" for Vite/Webpack.
 	if req.Header.Get("X-Forwarded-Host") == "" && incoming.Host != "" {
 		req.Header.Set("X-Forwarded-Host", incoming.Host)
 	}
 }
 
-// NewTunnelProxy creates an HTTP + WebSocket handler that proxies visitor requests
-// through Yamux streams with rate limiting, stream concurrency caps, metrics,
-// X-Forwarded-* headers, and upstream stall timeouts.
-func NewTunnelProxy(reg *registry.Registry, rootDomain string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		startTime := time.Now()                       // Start stopwatch to measure request latency
-		rw := metrics.NewResponseWriterWrapper(w)     // Wrap w so we capture final HTTP status & bytes written
-		reqID := middleware.GetRequestID(r.Context()) // Read trace ID stamped by RequestID middleware
+// ServeHTTP implements http.Handler for TunnelProxy.
+func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
+	rw := metrics.NewResponseWriterWrapper(w)
+	reqID := middleware.GetRequestID(r.Context())
 
-		// 1. Extract subdomain from Host header (e.g. "apoorv.tunnel.dev:8080" -> "apoorv")
-		subdomain, err := router.ExtractSubdomain(r.Host, rootDomain)
-		if err != nil {
-			slog.Warn("invalid host header", "host", r.Host, "request_id", reqID, "err", err)
-			http.Error(rw, "Invalid tunnel URL: "+err.Error(), http.StatusBadRequest)
-			return
-		}
+	// 1. Extract subdomain from Host header (e.g. "apoorv.tunnel.dev:8080" -> "apoorv")
+	subdomain, err := router.ExtractSubdomain(r.Host, tp.rootDomain)
+	if err != nil {
+		slog.Warn("invalid host header", "host", r.Host, "request_id", reqID, "err", err)
+		http.Error(rw, "Invalid tunnel URL: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 
-		// Record Prometheus metrics right before returning.
-		defer func() {
-			metrics.InstrumentHandler(subdomain, r.Method, time.Since(startTime), rw.StatusCode, r.ContentLength, rw.BytesWritten)
-		}()
+	defer func() {
+		metrics.InstrumentHandler(subdomain, r.Method, time.Since(startTime), rw.StatusCode, r.ContentLength, rw.BytesWritten)
+	}()
 
-		// 2. Token Bucket Rate Limiter check -> HTTP 429 if visitor spams too fast
-		if !defaultRateLimiter.AllowKey(subdomain) {
-			slog.Warn("rate limit exceeded", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
-			rw.Header().Set("Retry-After", "1")
-			http.Error(rw, "429 Too Many Requests: Rate limit exceeded", http.StatusTooManyRequests)
-			return
-		}
+	// 2. Token Bucket Rate Limiter check -> HTTP 429 if visitor spams too fast
+	if !tp.limiter.AllowKey(subdomain) {
+		slog.Warn("rate limit exceeded", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
+		rw.Header().Set("Retry-After", "1")
+		http.Error(rw, "429 Too Many Requests: Rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
 
-		// 3. Look up the client's tunnel in the in-memory registry
-		tunnel, ok := reg.Get(subdomain)
-		if !ok {
-			slog.Info("tunnel not found in registry", "subdomain", subdomain, "request_id", reqID)
-			http.Error(rw, "Tunnel not found or offline", http.StatusNotFound)
-			return
-		}
+	// 3. Look up the client's tunnel in the in-memory registry
+	tunnel, ok := tp.reg.Get(subdomain)
+	if !ok {
+		slog.Info("tunnel not found in registry", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "Tunnel not found or offline", http.StatusNotFound)
+		return
+	}
 
-		// 4. Visitor Basic Auth Gate: verify credentials BEFORE opening streams or WebSockets
-		// so unauthenticated visitors cannot consume StreamSemaphore slots.
-		if !middleware.CheckBasicAuth(tunnel.BasicAuth, rw, r) {
-			slog.Warn("visitor basic auth rejected", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
-			return
-		}
+	// 4. Visitor Basic Auth Gate: verify credentials BEFORE opening streams or WebSockets
+	if !middleware.CheckBasicAuth(tunnel.BasicAuth, rw, r) {
+		slog.Warn("visitor basic auth rejected", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
+		return
+	}
 
-		// 4. Grace Period check: if client briefly dropped, hold subdomain for 45s instead of deleting it
-		if tunnel.State == registry.StateGracePeriod || tunnel.Session == nil {
-			slog.Info("tunnel is in grace period, client reconnecting", "subdomain", subdomain, "request_id", reqID)
-			http.Error(rw, "503 Service Unavailable: Tunnel is reconnecting, please retry in a moment", http.StatusServiceUnavailable)
-			return
-		}
-		if tunnel.Session.IsClosed() {
-			reg.MarkGracePeriod(subdomain, 45*time.Second)
-			slog.Warn("client session is closed, entered grace period", "subdomain", subdomain, "request_id", reqID)
-			http.Error(rw, "503 Service Unavailable: Tunnel client disconnected", http.StatusServiceUnavailable)
-			return
-		}
+	// 5. Grace Period check: if client briefly dropped, hold subdomain instead of deleting it
+	if tunnel.State == registry.StateGracePeriod || tunnel.Session == nil {
+		slog.Info("tunnel is in grace period, client reconnecting", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "503 Service Unavailable: Tunnel is reconnecting, please retry in a moment", http.StatusServiceUnavailable)
+		return
+	}
+	if tunnel.Session.IsClosed() {
+		tp.reg.MarkGracePeriod(subdomain, tp.cfg.GracePeriod)
+		slog.Warn("client session is closed, entered grace period", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "503 Service Unavailable: Tunnel client disconnected", http.StatusServiceUnavailable)
+		return
+	}
 
-		// 5. Stream Semaphore: non-blocking check capping parallel streams at 100 per tunnel
-		sem := GetTunnelSemaphore(subdomain, 100)
-		if !sem.TryAcquire() {
-			slog.Warn("tunnel stream limit reached", "subdomain", subdomain, "request_id", reqID, "in_use", sem.InUse())
-			http.Error(rw, "503 Service Unavailable: Tunnel stream limit reached", http.StatusServiceUnavailable)
-			return
-		}
+	// 6. Stream Semaphore: non-blocking check capping parallel streams per tunnel
+	sem := tp.getSemaphore(subdomain, tp.cfg.MaxStreams)
+	if !sem.TryAcquire() {
+		slog.Warn("tunnel stream limit reached", "subdomain", subdomain, "request_id", reqID, "in_use", sem.InUse())
+		http.Error(rw, "503 Service Unavailable: Tunnel stream limit reached", http.StatusServiceUnavailable)
+		return
+	}
 
-		// Track live in-flight streams in Prometheus; bundle both cleanups into releaseFn
-		// guarded by sync.Once so it is guaranteed to execute exactly once.
-		metrics.ActiveStreams.WithLabelValues(subdomain).Inc()
-		var releaseOnce sync.Once
-		releaseFn := func() {
-			releaseOnce.Do(func() {
-				sem.Release()
-				metrics.ActiveStreams.WithLabelValues(subdomain).Dec()
-			})
-		}
+	metrics.ActiveStreams.WithLabelValues(subdomain).Inc()
+	var releaseOnce sync.Once
+	releaseFn := func() {
+		releaseOnce.Do(func() {
+			sem.Release()
+			metrics.ActiveStreams.WithLabelValues(subdomain).Dec()
+		})
+	}
 
-		// 6. WebSocket Upgrade branch: if "Upgrade: websocket", hijack raw socket and hand
-		// releaseFn to the background WebSocket goroutine so the slot stays held until WS closes.
-		injectForwardedHeaders(r, r) // Stamp X-Forwarded-* headers for WebSocket upgrades too
-		if HandleWebSocketHijack(rw, r, tunnel.Session, subdomain, reqID, releaseFn) {
-			return // Do NOT defer releaseFn here; HandleWebSocketHijack owns it now!
-		}
-		defer releaseFn() // Normal HTTP: release semaphore & decrement gauge when ServeHTTP returns
+	// 7. WebSocket Upgrade branch
+	injectForwardedHeaders(r, r)
+	if HandleWebSocketHijack(rw, r, tunnel.Session, subdomain, reqID, releaseFn) {
+		return
+	}
+	defer releaseFn()
 
-		// 7. Build ReverseProxy with custom DialContext (Yamux stream) + explicit stall timeouts
-		proxy := &httputil.ReverseProxy{
-			FlushInterval: -1, // Push SSE / streaming response chunks to visitors immediately!
-			Director: func(req *http.Request) {
-				req.URL.Scheme = "http"
-				req.URL.Host = r.Host
-				req.Host = r.Host // Preserve Host header (client forwarder rewrites if --host-header is set)
-				injectForwardedHeaders(req, r)
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:     true,             // Open a fresh Yamux stream per request; never reuse stale closed streams
-				ResponseHeaderTimeout: 30 * time.Second, // Abort hung local apps that don't send headers within 30s
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					// Open a lightweight virtual stream inside the existing Yamux TCP connection
-					stream, err := tunnel.Session.OpenStream()
-					if err != nil {
-						slog.Error("failed to open yamux stream", "subdomain", subdomain, "request_id", reqID, "err", err)
-						return nil, err
-					}
+	// 8. ReverseProxy with custom DialContext (Yamux stream) + explicit stall timeouts
+	reqDone := make(chan struct{})
+	defer close(reqDone)
 
-					// Context cancellation hook: if visitor closes browser tab, close Yamux stream immediately
-					go func() {
-						<-ctx.Done()
+	proxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Director: func(req *http.Request) {
+			req.URL.Scheme = "http"
+			req.URL.Host = r.Host
+			req.Host = r.Host
+			injectForwardedHeaders(req, r)
+		},
+		Transport: &http.Transport{
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				stream, err := tunnel.Session.OpenStream()
+				if err != nil {
+					slog.Error("failed to open yamux stream", "subdomain", subdomain, "request_id", reqID, "err", err)
+					return nil, err
+				}
+
+				go func() {
+					select {
+					case <-ctx.Done():
 						_ = stream.Close()
-					}()
+					case <-reqDone:
+						// Request finished normally — exit goroutine immediately, zero leak!
+					}
+				}()
 
-					slog.Info("yamux stream opened for visitor request",
-						"subdomain", subdomain,
-						"request_id", reqID,
-						"stream_id", stream.StreamID(),
-						"method", r.Method,
-						"path", r.URL.Path,
-					)
-					return stream, nil
-				},
+				slog.Info("yamux stream opened for visitor request",
+					"subdomain", subdomain,
+					"request_id", reqID,
+					"stream_id", stream.StreamID(),
+					"method", r.Method,
+					"path", r.URL.Path,
+				)
+				return stream, nil
 			},
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				slog.Error("reverse proxy error", "subdomain", subdomain, "request_id", reqID, "err", err)
-				http.Error(w, "Bad Gateway: tunnel client failed to respond", http.StatusBadGateway)
-			},
-		}
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Error("reverse proxy error", "subdomain", subdomain, "request_id", reqID, "err", err)
+			http.Error(w, "Bad Gateway: tunnel client failed to respond", http.StatusBadGateway)
+		},
+	}
 
-		// 8. Execute reverse proxy using rw (the wrapped ResponseWriter) so metrics are captured!
-		proxy.ServeHTTP(rw, r)
-	})
+	proxy.ServeHTTP(rw, r)
 }
