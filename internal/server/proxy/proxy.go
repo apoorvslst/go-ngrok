@@ -1,161 +1,265 @@
-/*
-	Normal Reverse Proxy (jaise Nginx ya Caddy) kaise kaam karta hai?
-	Jab Nginx ko request milti hai, toh woh backend tak ek naya TCP connection dial karta hai:
-	Visitor -> Nginx -> net.Dial("tcp", "backend:3000") -> Backend
-
-	Humare sath problem kya hai?
-	Humara backend developer ke ghar ke laptop par hai, jo Wi-Fi Router / NAT ke peeche band hai.
-	Server laptop ko net.Dial kar hi nahi sakta!
-
-	The Genius Solution:
-	Go standard library ka httputil.ReverseProxy internally ek http.Transport use karta hai.
-	Aur http.Transport mein ek setting hoti hai: DialContext (jo decide karti hai ki backend se kaise connect hona hai).
-	Hum is DialContext function ko hijack (override) kar dete hain!
-	Normal ReverseProxy:
-	  Transport.DialContext ──► net.Dial("tcp", ...) ──► New TCP Connection
-	HAMARA ReverseProxy:
-	  Transport.DialContext ──► tunnel.Session.OpenStream() ──► Yamux Virtual Stream!
-
-	🔥 Day 8 Armor Additions:
-	1. Token Bucket Rate Limiter: Har subdomain ke requests ko cap karta hai (e.g. 50 req/sec with burst).
-	   Agar limit cross ho -> HTTP 429 Too Many Requests!
-	2. Per-Tunnel Stream Semaphore: Har client laptop par active parallel streams ko cap karta hai (max 100).
-	   Agar 101st stream aayi -> HTTP 503 Service Unavailable (Laptop crash hone se bachao).
-	3. Context Cancellation: Agar visitor browser tab band kar de, request context turant cancel ho jata hai
-	   aur Yamux stream cleanly terminate ho jati hai (zero wasted database queries on local app).
-*/
-
 package proxy
 
 import (
-	"context"
-	"log/slog"
-	"net"
-	"net/http"
-	"net/http/httputil"
-	"sync"
+	"context"           // Carries cancellation signals (e.g. when a visitor closes their browser tab)
+	"log/slog"          // Structured key-value logging
+	"net"               // Network connection interface (net.Conn) & SplitHostPort
+	"net/http"          // HTTP request/response types
+	"net/http/httputil" // Go's built-in ReverseProxy engine
+	"sync"              // RWMutex & sync.Once for safe concurrency & cleanup
+	"time"              // Durations for latency measurement, timeouts, and grace period
 
-	"github.com/apoorvslst/go-ngrok/internal/server/limiter"
-	"github.com/apoorvslst/go-ngrok/internal/server/registry"
-	"github.com/apoorvslst/go-ngrok/internal/server/router"
+	"github.com/apoorvslst/go-ngrok/internal/metrics"           // Prometheus metrics + ResponseWriterWrapper
+	"github.com/apoorvslst/go-ngrok/internal/server/limiter"    // Token Bucket rate limiter (prevents spam floods)
+	"github.com/apoorvslst/go-ngrok/internal/server/middleware" // GetRequestID helper for log correlation
+	"github.com/apoorvslst/go-ngrok/internal/server/registry"   // Subdomain lookup & grace period state
+	"github.com/apoorvslst/go-ngrok/internal/server/router"     // Extracts subdomain from HTTP Host header
 )
 
-var (
-	// DefaultRateLimiter: 50 requests/sec with burst capacity of 100
-	defaultRateLimiter = limiter.NewRateLimiter(100.0, 50.0)
+// ProxyConfig configures per-tunnel concurrency limits, rate limits, and grace periods.
+type ProxyConfig struct {
+	MaxStreams  int
+	RateLimit   float64
+	RateBurst   float64
+	GracePeriod time.Duration
+}
 
-	// Har subdomain ke liye per-tunnel semaphore cache
-	semaphoresMu sync.RWMutex
-	semaphores   = make(map[string]*StreamSemaphore)
-)
+// DefaultProxyConfig returns safe production defaults.
+func DefaultProxyConfig() ProxyConfig {
+	return ProxyConfig{
+		MaxStreams:  100,
+		RateLimit:   50.0,
+		RateBurst:   100.0,
+		GracePeriod: 45 * time.Second,
+	}
+}
 
-// GetTunnelSemaphore returns or initializes a StreamSemaphore for the specified subdomain.
+// TunnelProxy handles visitor HTTP + WebSocket requests, owning its own
+// rate limiter and per-tunnel semaphore map so stale keys can be evicted cleanly.
+type TunnelProxy struct {
+	reg        *registry.Registry
+	rootDomain string
+	cfg        ProxyConfig
+	limiter    *limiter.RateLimiter
+
+	semMu      sync.RWMutex
+	semaphores map[string]*StreamSemaphore
+}
+
+// Shared default proxy instance for backwards-compatible GetTunnelSemaphore() test helper.
+var defaultProxyForTests = NewTunnelProxyWithConfig(nil, "", DefaultProxyConfig())
+
+// GetTunnelSemaphore returns or creates a StreamSemaphore on the default proxy instance.
 func GetTunnelSemaphore(subdomain string, maxConcurrent int) *StreamSemaphore {
-	semaphoresMu.RLock()
-	sem, exists := semaphores[subdomain]
-	semaphoresMu.RUnlock()
+	return defaultProxyForTests.getSemaphore(subdomain, maxConcurrent)
+}
+
+// NewTunnelProxyWithConfig constructs a configured TunnelProxy.
+func NewTunnelProxyWithConfig(reg *registry.Registry, rootDomain string, cfg ProxyConfig) *TunnelProxy {
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = 100
+	}
+	if cfg.RateBurst <= 0 {
+		cfg.RateBurst = 100
+	}
+	if cfg.RateLimit <= 0 {
+		cfg.RateLimit = 50
+	}
+	if cfg.GracePeriod <= 0 {
+		cfg.GracePeriod = 45 * time.Second
+	}
+	return &TunnelProxy{
+		reg:        reg,
+		rootDomain: rootDomain,
+		cfg:        cfg,
+		limiter:    limiter.NewRateLimiter(cfg.RateBurst, cfg.RateLimit),
+		semaphores: make(map[string]*StreamSemaphore),
+	}
+}
+
+// NewTunnelProxy creates an HTTP + WebSocket handler with default ProxyConfig.
+func NewTunnelProxy(reg *registry.Registry, rootDomain string) http.Handler {
+	tp := NewTunnelProxyWithConfig(reg, rootDomain, DefaultProxyConfig())
+	tp.semaphores = defaultProxyForTests.semaphores
+	return tp
+}
+
+func (tp *TunnelProxy) getSemaphore(subdomain string, maxConcurrent int) *StreamSemaphore {
+	tp.semMu.RLock()
+	sem, exists := tp.semaphores[subdomain]
+	tp.semMu.RUnlock()
 	if exists {
 		return sem
 	}
 
-	semaphoresMu.Lock()
-	defer semaphoresMu.Unlock()
-	sem, exists = semaphores[subdomain]
+	tp.semMu.Lock()
+	defer tp.semMu.Unlock()
+	sem, exists = tp.semaphores[subdomain]
 	if !exists {
 		sem = NewStreamSemaphore(maxConcurrent)
-		semaphores[subdomain] = sem
+		tp.semaphores[subdomain] = sem
 	}
 	return sem
 }
 
-// NewTunnelProxy creates an HTTP handler that proxies visitor requests through yamux streams
-// with rate limiting, stream concurrency bounding, and graceful error handling.
-func NewTunnelProxy(reg *registry.Registry, rootDomain string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 1. Subdomain extract karo
-		subdomain, err := router.ExtractSubdomain(r.Host, rootDomain)
-		if err != nil {
-			http.Error(w, "Invalid tunnel URL", http.StatusBadRequest)
-			return
+// EvictTunnel removes cached rate-limiter buckets and semaphores when a tunnel expires,
+// preventing unbounded RAM growth on long-running servers.
+func (tp *TunnelProxy) EvictTunnel(subdomain string) {
+	tp.limiter.EvictKey(subdomain)
+	tp.semMu.Lock()
+	delete(tp.semaphores, subdomain)
+	tp.semMu.Unlock()
+}
+
+// injectForwardedHeaders stamps standard proxy headers onto req before forwarding
+// down the Yamux stream so the developer's local app knows the real visitor IP,
+// original public Host, and whether the visitor arrived over HTTPS.
+func injectForwardedHeaders(req *http.Request, incoming *http.Request) {
+	if clientIP, _, err := net.SplitHostPort(incoming.RemoteAddr); err == nil && clientIP != "" {
+		if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
+			req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
+		} else {
+			req.Header.Set("X-Forwarded-For", clientIP)
 		}
-
-		// 2. 🛡️ Step A: Rate Limiter Check (Token Bucket)
-		// Agar visitor spam kar raha hai toh turant 429 Too Many Requests return karo
-		if !defaultRateLimiter.AllowKey(subdomain) {
-			slog.Warn("rate limit exceeded for subdomain", "subdomain", subdomain, "remote", r.RemoteAddr)
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "429 Too Many Requests: Rate limit exceeded", http.StatusTooManyRequests)
-			return
+		if req.Header.Get("X-Real-IP") == "" {
+			req.Header.Set("X-Real-IP", clientIP)
 		}
+	}
 
-		// 3. Check karo ki kya yeh tunnel online hai
-		tunnel, ok := reg.Get(subdomain)
-		if !ok {
-			http.Error(w, "Tunnel not found or offline", http.StatusNotFound)
-			return
-		}
+	if incoming.TLS != nil || incoming.Header.Get("X-Forwarded-Proto") == "https" {
+		req.Header.Set("X-Forwarded-Proto", "https")
+	} else if req.Header.Get("X-Forwarded-Proto") == "" {
+		req.Header.Set("X-Forwarded-Proto", "http")
+	}
 
-		// 4. Check karo ki yamux session abhi bhi zinda hai ya nahi
-		if tunnel.Session.IsClosed() {
-			reg.Delete(subdomain)
-			http.Error(w, "Tunnel client disconnected", http.StatusBadGateway)
-			return
-		}
+	if req.Header.Get("X-Forwarded-Host") == "" && incoming.Host != "" {
+		req.Header.Set("X-Forwarded-Host", incoming.Host)
+	}
+}
 
-		// 5. 🛡️ Step B: Per-Tunnel Stream Semaphore (Concurrency bounding)
-		// Ek laptop par ek time pe max 100 parallel streams allow karo taaki laptop freeze na ho!
-		sem := GetTunnelSemaphore(subdomain, 100)
-		if !sem.TryAcquire() {
-			slog.Warn("tunnel stream limit reached",
-				"subdomain", subdomain,
-				"in_use", sem.InUse(),
-				"max", 100,
-			)
-			http.Error(w, "503 Service Unavailable: Tunnel stream limit reached", http.StatusServiceUnavailable)
-			return
-		}
-		// Request complete hone par semaphore slot release karo
-		defer sem.Release()
+// ServeHTTP implements http.Handler for TunnelProxy.
+func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
+	rw := metrics.NewResponseWriterWrapper(w)
+	reqID := middleware.GetRequestID(r.Context())
 
-		// 6. ReverseProxy configure karo custom DialContext ke saath
-		proxy := &httputil.ReverseProxy{
-			Director: func(req *http.Request) {
-				req.URL.Scheme = "http"
-				req.URL.Host = r.Host
-				req.Host = r.Host // Original Host header preserve karo
-			},
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					// Naya TCP dial karne ke bajaye Yamux virtual stream open karo!
-					stream, err := tunnel.Session.OpenStream()
-					if err != nil {
-						slog.Error("failed to open yamux stream", "subdomain", subdomain, "err", err)
-						return nil, err
-					}
+	// 1. Extract subdomain from Host header (e.g. "apoorv.tunnel.dev:8080" -> "apoorv")
+	subdomain, err := router.ExtractSubdomain(r.Host, tp.rootDomain)
+	if err != nil {
+		slog.Warn("invalid host header", "host", r.Host, "request_id", reqID, "err", err)
+		http.Error(rw, "Invalid tunnel URL: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 
-					// Context propagation: Agar visitor cancel/disconnect kare, stream close ho sake
-					go func() {
-						<-ctx.Done()
+	defer func() {
+		metrics.InstrumentHandler(subdomain, r.Method, time.Since(startTime), rw.StatusCode, r.ContentLength, rw.BytesWritten)
+	}()
+
+	// 2. Token Bucket Rate Limiter check -> HTTP 429 if visitor spams too fast
+	if !tp.limiter.AllowKey(subdomain) {
+		slog.Warn("rate limit exceeded", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
+		rw.Header().Set("Retry-After", "1")
+		http.Error(rw, "429 Too Many Requests: Rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+
+	// 3. Look up the client's tunnel in the in-memory registry
+	tunnel, ok := tp.reg.Get(subdomain)
+	if !ok {
+		slog.Info("tunnel not found in registry", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "Tunnel not found or offline", http.StatusNotFound)
+		return
+	}
+
+	// 4. Visitor Basic Auth Gate: verify credentials BEFORE opening streams or WebSockets
+	if !middleware.CheckBasicAuth(tunnel.BasicAuth, rw, r) {
+		slog.Warn("visitor basic auth rejected", "subdomain", subdomain, "request_id", reqID, "remote", r.RemoteAddr)
+		return
+	}
+
+	// 5. Grace Period check: if client briefly dropped, hold subdomain instead of deleting it
+	if tunnel.State == registry.StateGracePeriod || tunnel.Session == nil {
+		slog.Info("tunnel is in grace period, client reconnecting", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "503 Service Unavailable: Tunnel is reconnecting, please retry in a moment", http.StatusServiceUnavailable)
+		return
+	}
+	if tunnel.Session.IsClosed() {
+		tp.reg.MarkGracePeriod(subdomain, tp.cfg.GracePeriod)
+		slog.Warn("client session is closed, entered grace period", "subdomain", subdomain, "request_id", reqID)
+		http.Error(rw, "503 Service Unavailable: Tunnel client disconnected", http.StatusServiceUnavailable)
+		return
+	}
+
+	// 6. Stream Semaphore: non-blocking check capping parallel streams per tunnel
+	sem := tp.getSemaphore(subdomain, tp.cfg.MaxStreams)
+	if !sem.TryAcquire() {
+		slog.Warn("tunnel stream limit reached", "subdomain", subdomain, "request_id", reqID, "in_use", sem.InUse())
+		http.Error(rw, "503 Service Unavailable: Tunnel stream limit reached", http.StatusServiceUnavailable)
+		return
+	}
+
+	metrics.ActiveStreams.WithLabelValues(subdomain).Inc()
+	var releaseOnce sync.Once
+	releaseFn := func() {
+		releaseOnce.Do(func() {
+			sem.Release()
+			metrics.ActiveStreams.WithLabelValues(subdomain).Dec()
+		})
+	}
+
+	// 7. WebSocket Upgrade branch
+	injectForwardedHeaders(r, r)
+	if HandleWebSocketHijack(rw, r, tunnel.Session, subdomain, reqID, releaseFn) {
+		return
+	}
+	defer releaseFn()
+
+	// 8. ReverseProxy with custom DialContext (Yamux stream) + explicit stall timeouts
+	reqDone := make(chan struct{})
+	defer close(reqDone)
+
+	proxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Director: func(req *http.Request) {
+			req.URL.Scheme = "http"
+			req.URL.Host = r.Host
+			req.Host = r.Host
+			injectForwardedHeaders(req, r)
+		},
+		Transport: &http.Transport{
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				stream, err := tunnel.Session.OpenStream()
+				if err != nil {
+					slog.Error("failed to open yamux stream", "subdomain", subdomain, "request_id", reqID, "err", err)
+					return nil, err
+				}
+
+				go func() {
+					select {
+					case <-ctx.Done():
 						_ = stream.Close()
-					}()
+					case <-reqDone:
+						// Request finished normally — exit goroutine immediately, zero leak!
+					}
+				}()
 
-					slog.Info("yamux stream opened for visitor request",
-						"subdomain", subdomain,
-						"stream_id", stream.StreamID(),
-						"method", r.Method,
-						"path", r.URL.Path,
-					)
-					return stream, nil
-				},
+				slog.Info("yamux stream opened for visitor request",
+					"subdomain", subdomain,
+					"request_id", reqID,
+					"stream_id", stream.StreamID(),
+					"method", r.Method,
+					"path", r.URL.Path,
+				)
+				return stream, nil
 			},
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				// Agar client disconnect ya timeout hua ho
-				slog.Error("proxy error", "subdomain", subdomain, "err", err)
-				http.Error(w, "Bad Gateway: tunnel client failed to respond", http.StatusBadGateway)
-			},
-		}
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Error("reverse proxy error", "subdomain", subdomain, "request_id", reqID, "err", err)
+			http.Error(w, "Bad Gateway: tunnel client failed to respond", http.StatusBadGateway)
+		},
+	}
 
-		// 7. Request ko actually forward karo
-		proxy.ServeHTTP(w, r)
-	})
+	proxy.ServeHTTP(rw, r)
 }

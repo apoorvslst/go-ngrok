@@ -6,45 +6,53 @@ import (
 	"testing"
 )
 
-// TestRecoverer_RecoversPanic verifies that panics in handlers don't crash the server.
-func TestRecoverer_RecoversPanic(t *testing.T) {
-	// A handler that panics
+func TestRecoverer_CatchesPanic(t *testing.T) {
+	// A buggy handler that triggers a panic
 	panickingHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		panic("nil pointer dereference or crash simulated")
+		panic("simulated fatal nil-pointer dereference in proxy")
 	})
 
-	// Wrap with Recoverer
-	protected := Recoverer(panickingHandler)
+	// Wrap with our Recoverer middleware
+	protectedHandler := Recoverer(panickingHandler)
 
-	req := httptest.NewRequest(http.MethodGet, "/boom", nil)
-	rr := httptest.NewRecorder()
+	// Fire a test request
+	req := httptest.NewRequest("GET", "/cause-crash", nil)
+	rec := httptest.NewRecorder()
 
-	// This should NOT crash the test process!
-	protected.ServeHTTP(rr, req)
+	// This call would kill the test process if Recoverer didn't catch it!
+	protectedHandler.ServeHTTP(rec, req)
 
-	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 Internal Server Error, got %d", rr.Code)
+	// Verify that the visitor receives a clean 500 status code
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status 500 Internal Server Error, got %d", rec.Code)
+	}
+
+	// Verify error message in body
+	body := rec.Body.String()
+	if body != "500 Internal Server Error\n" {
+		t.Errorf("expected 500 error body, got %q", body)
 	}
 }
 
-// TestRecoverer_NormalExecution verifies normal handlers execute uninterrupted.
-func TestRecoverer_NormalExecution(t *testing.T) {
-	normalHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestRecoverer_PassesNormalRequests(t *testing.T) {
+	// A normal healthy handler
+	healthyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("all good"))
+		_, _ = w.Write([]byte("healthy response"))
 	})
 
-	protected := Recoverer(normalHandler)
+	protectedHandler := Recoverer(healthyHandler)
 
-	req := httptest.NewRequest(http.MethodGet, "/ok", nil)
-	rr := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/health", nil)
+	rec := httptest.NewRecorder()
 
-	protected.ServeHTTP(rr, req)
+	protectedHandler.ServeHTTP(rec, req)
 
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d", rr.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rec.Code)
 	}
-	if rr.Body.String() != "all good" {
-		t.Fatalf("unexpected body: %s", rr.Body.String())
+	if rec.Body.String() != "healthy response" {
+		t.Errorf("expected 'healthy response', got %q", rec.Body.String())
 	}
 }
+

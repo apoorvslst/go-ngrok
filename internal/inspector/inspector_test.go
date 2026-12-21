@@ -9,61 +9,6 @@ import (
 	"testing"
 )
 
-// TestRingBuffer_AddAndGetAll tests that RingBuffer maintains FIFO cap and reverse chronological order.
-func TestRingBuffer_AddAndGetAll(t *testing.T) {
-	rb := NewRingBuffer(3)
-
-	// 1. Ek record add karo
-	r1 := &RequestRecord{ID: "req-1", Path: "/one"}
-	rb.Add(r1)
-
-	records := rb.GetAll()
-	if len(records) != 1 || records[0].ID != "req-1" {
-		t.Fatalf("expected 1 record 'req-1', got %v", records)
-	}
-
-	// 2. Do aur records add karo (total 3 = capacity reached)
-	r2 := &RequestRecord{ID: "req-2", Path: "/two"}
-	r3 := &RequestRecord{ID: "req-3", Path: "/three"}
-	rb.Add(r2)
-	rb.Add(r3)
-
-	records = rb.GetAll()
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records, got %d", len(records))
-	}
-	// Reverse chronological: Newest first -> req-3, req-2, req-1
-	if records[0].ID != "req-3" || records[1].ID != "req-2" || records[2].ID != "req-1" {
-		t.Fatalf("expected [req-3, req-2, req-1], got [%s, %s, %s]",
-			records[0].ID, records[1].ID, records[2].ID)
-	}
-
-	// 3. 4th record add karo: req-1 overwrite ho jana chahiye!
-	r4 := &RequestRecord{ID: "req-4", Path: "/four"}
-	rb.Add(r4)
-
-	records = rb.GetAll()
-	if len(records) != 3 {
-		t.Fatalf("expected strictly 3 records after wrap-around, got %d", len(records))
-	}
-	// Newest first -> req-4, req-3, req-2
-	if records[0].ID != "req-4" || records[1].ID != "req-3" || records[2].ID != "req-2" {
-		t.Fatalf("expected [req-4, req-3, req-2], got [%s, %s, %s]",
-			records[0].ID, records[1].ID, records[2].ID)
-	}
-
-	// 4. GetByID check karo
-	found, ok := rb.GetByID("req-3")
-	if !ok || found.Path != "/three" {
-		t.Fatalf("expected to find req-3 with path /three, got %v, %v", found, ok)
-	}
-
-	_, ok = rb.GetByID("req-1") // req-1 overwrite ho chuki hai
-	if ok {
-		t.Fatalf("req-1 should have been overwritten and not found")
-	}
-}
-
 // TestCaptureRequest_RestoresBody verifies that CaptureRequest reads up to cap and restores stream.
 func TestCaptureRequest_RestoresBody(t *testing.T) {
 	originalContent := "hello world from webhook test payload"

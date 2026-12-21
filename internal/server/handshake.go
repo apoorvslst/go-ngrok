@@ -1,171 +1,151 @@
 package server
 
 import (
-	"errors" // For returning standard Go error values
-	"fmt"    // For formatting strings (fmt.Sprintf) and error wrapping (%w)
-	"net"    // For network connection types like net.Conn
-	"time"   // For setting network read timeouts and unix timestamps
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
 
-	"github.com/apoorvslst/go-ngrok/internal/protocol" // Our custom framing codec and message structs
+	"github.com/apoorvslst/go-ngrok/internal/protocol"
+	"github.com/apoorvslst/go-ngrok/internal/store"
 )
 
-// isValidSubdomain enforces alphanumeric characters and hyphens between 3 and 30 chars.
-// This prevents illegal DNS names, path injection, or shell exploit strings.
+// reservedSubdomains blocks system/infrastructure words so users cannot spoof
+// admin panels, APIs, or health endpoints.
+var reservedSubdomains = map[string]struct{}{
+	"admin":     {},
+	"api":       {},
+	"www":       {},
+	"app":       {},
+	"metrics":   {},
+	"healthz":   {},
+	"readyz":    {},
+	"status":    {},
+	"tunnel":    {},
+	"root":      {},
+	"localhost": {},
+	"debug":     {},
+}
+
+// isValidSubdomain enforces:
+// - 3 to 30 characters
+// - only lowercase letters, digits, and single hyphens (^[a-z0-9-]{3,30}$)
+// - cannot start/end with '-' or contain '--'
+// - not in the reserved keyword blocklist
 func isValidSubdomain(sub string) bool {
-	// Guard Check 1: Length must be between 3 and 30 characters
 	if len(sub) < 3 || len(sub) > 30 {
 		return false
 	}
+	if strings.HasPrefix(sub, "-") || strings.HasSuffix(sub, "-") || strings.Contains(sub, "--") {
+		return false
+	}
+	if _, isReserved := reservedSubdomains[sub]; isReserved {
+		return false
+	}
 
-	// Guard Check 2: Loop through each character to ensure it is DNS-safe
 	for _, ch := range sub {
-		isLower := ch >= 'a' && ch <= 'z' // Allowed lowercase letter
-		isDigit := ch >= '0' && ch <= '9' // Allowed digit
-		isHyphen := ch == '-'             // Allowed hyphen separator
-
-		// If the character is NOT a lowercase letter, NOT a digit, and NOT a hyphen -> reject
+		isLower := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		isHyphen := ch == '-'
 		if !(isLower || isDigit || isHyphen) {
 			return false
 		}
 	}
-
-	// All characters are valid and safe
 	return true
 }
 
-// PerformHandshake validates the incoming client hello frame under a strict 5-second deadline.
-func PerformHandshake(conn net.Conn, validToken string, domainRoot string) (*protocol.HelloMessage, error) {
-	// Step 1: Set a strict 5-second deadline on the socket for reading the handshake.
-	// This protects the server from Slowloris attacks (clients connecting and staying silent forever).
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-
-	// Step 2: Ensure the deadline is reset (cleared) when this function exits.
-	// Passing a zero time (time.Time{}) disables the timeout so regular tunnel data streaming isn't cut off.
-	defer conn.SetReadDeadline(time.Time{})
-
-	// Step 3: Read and decode the client's HelloMessage using our generic streaming codec.
-	hello, err := protocol.ReadMessage[protocol.HelloMessage](conn)
-	if err != nil {
-		// If read fails (e.g. client timed out after 5s or sent invalid JSON), return the error.
-		return nil, fmt.Errorf("handshake read failed: %w", err)
-	}
-
-	// Step 4: Verify Message Type. The very first frame MUST be a "HELLO" message.
-	if hello.Type != protocol.MsgHello {
-		errMsg := "invalid handshake: expected HELLO message"
-		// Politely send a structured error message frame to the client before dropping the socket
-		_ = protocol.WriteMessage(conn, protocol.AuthResponseMessage{
-			Type:         protocol.MsgAuthErr,
-			Success:      false,
-			ErrorMessage: errMsg,
-			ServerTime:   time.Now().Unix(),
-		})
-		return nil, errors.New(errMsg)
-	}
-
-	// Step 5: Verify Authentication Token against the server's expected secret token.
-	if hello.Token != validToken {
-		errMsg := "authentication failed: invalid or expired token"
-		// Send structured rejection frame so the client CLI can display a user-friendly error
-		_ = protocol.WriteMessage(conn, protocol.AuthResponseMessage{
-			Type:         protocol.MsgAuthErr,
-			Success:      false,
-			ErrorMessage: errMsg,
-			ServerTime:   time.Now().Unix(),
-		})
-		return nil, errors.New(errMsg)
-	}
-
-	// Step 6: Verify Subdomain Format using our helper function.
-	if !isValidSubdomain(hello.DesiredSubdomain) {
-		errMsg := fmt.Sprintf("invalid subdomain '%s': must be 3-30 lowercase alphanumeric characters", hello.DesiredSubdomain)
-		// Send structured validation error to client
-		_ = protocol.WriteMessage(conn, protocol.AuthResponseMessage{
-			Type:         protocol.MsgAuthErr,
-			Success:      false,
-			ErrorMessage: errMsg,
-			ServerTime:   time.Now().Unix(),
-		})
-		return nil, errors.New(errMsg)
-	}
-
-	// Step 7: Build the assigned public tunnel URL for this client.
-	// Example: "rahul-app" + "tunnel.dev" -> "https://rahul-app.tunnel.dev"
-	assignedURL := fmt.Sprintf("https://%s.%s", hello.DesiredSubdomain, domainRoot)
-
-	// Step 8: Build the success response payload.
-	// - Type: MsgAuthOK tells client "Authentication and reservation succeeded!"
-	// - Success: true tells client CLI to proceed with tunneling
-	// - AssignedURL: tells client what public URL was assigned
-	// - ServerTime: current Unix timestamp for clock synchronization & latency telemetry
-	resp := protocol.AuthResponseMessage{
-		Type:        protocol.MsgAuthOK,
-		Success:     true,
-		AssignedURL: assignedURL,
-		ServerTime:  time.Now().Unix(),
-	}
-
-	// Step 9: Send the success response JSON frame over the TCP connection to the client.
-	if err := protocol.WriteMessage(conn, resp); err != nil {
-		// If writing fails (network connection dropped suddenly), return the error.
-		return nil, fmt.Errorf("failed to send handshake response: %w", err)
-	}
-
-	// Handshake complete! Return the validated client information and nil error.
-	return hello, nil
+func sendAuthErr(conn net.Conn, msg string, fatal bool) {
+	_ = protocol.WriteMessage(conn, protocol.AuthResponseMessage{
+		Type:         protocol.MsgAuthErr,
+		Success:      false,
+		ErrorMessage: msg,
+		Fatal:        fatal,
+		ServerTime:   time.Now().Unix(),
+	})
 }
 
-/*
- Real-World Flow Example:
-Imagine a user named Rahul wants to expose his local Node.js server (localhost:3000) to the internet.
+// PerformHandshake validates a client HELLO against a single static token.
+// Kept for backwards compatibility; production listener uses PerformHandshakeWithStore.
+func PerformHandshake(conn net.Conn, validToken string, domainRoot string) (*protocol.HelloMessage, error) {
+	mem := store.NewMemoryStore()
+	_, _ = mem.SeedStaticToken("default@local", validToken)
+	hello, _, err := PerformHandshakeWithStore(context.Background(), conn, mem, domainRoot)
+	return hello, err
+}
 
-1. Rahul runs in his terminal:
-   $ tunnel --subdomain "rahul-app" --token "secret123"
+// PerformHandshakeWithStore authenticates the client's API token via SHA-256 lookup,
+// sanitizes/assigns the subdomain, enforces ownership, and replies with AssignedURL.
+func PerformHandshakeWithStore(
+	ctx context.Context,
+	conn net.Conn,
+	st store.Store,
+	domainRoot string,
+) (*protocol.HelloMessage, *store.AuthPrincipal, error) {
+	// 5-second read deadline protects against Slowloris attacks.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
-2. Rahul's client opens a TCP socket to our server (:9000).
-   The server starts a 5-second stopwatch (deadline). If Rahul's client stays silent for 5s, the server kicks him out.
+	hello, err := protocol.ReadMessage[protocol.HelloMessage](conn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("handshake read failed: %w", err)
+	}
 
-3. Rahul's client immediately sends a HELLO frame:
-   {"type":"HELLO", "token":"secret123", "desired_subdomain":"rahul-app", "client_version":"v1.0"}
+	if hello.Type != protocol.MsgHello {
+		errMsg := "invalid handshake: expected HELLO message"
+		sendAuthErr(conn, errMsg, true)
+		return nil, nil, errors.New(errMsg)
+	}
 
-4. The server inspects the frame:
-   - Check A: Is it a HELLO message? Yes!
-   - Check B: Is "secret123" the correct auth token? Yes!
-   - Check C: Is "rahul-app" a valid subdomain (3-30 chars, no illegal characters)? Yes!
+	// Bound database auth + claim checks inside a 5-second context timeout.
+	dbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 
-5. The server creates the public URL "https://rahul-app.tunnel.dev" and replies with AUTH_OK:
-   {"type":"AUTH_OK", "success":true, "assigned_url":"https://rahul-app.tunnel.dev"}
+	// 1. Validate API token using SHA-256 digest (raw token is NEVER logged).
+	principal, err := st.ValidateToken(dbCtx, hello.Token)
+	if err != nil {
+		errMsg := "authentication failed: invalid or revoked token"
+		sendAuthErr(conn, errMsg, true)
+		return nil, nil, fmt.Errorf("%s: %w", errMsg, err)
+	}
 
-6. Rahul's terminal displays:
-   "Tunnel Active! Forwarding https://rahul-app.tunnel.dev -> localhost:3000"
-   The handshake is complete, the 5-second timer is turned off, and the tunnel is ready to stream traffic!
+	// 2. If client omitted DesiredSubdomain, assign a memorable random pet-name.
+	if hello.DesiredSubdomain == "" {
+		hello.DesiredSubdomain = protocol.GenerateRandomSubdomain()
+	}
 
------------------------------------------------------------------------------
- HOW THE URL IS FORMED & HOW TRAFFIC REACHES RAHUL'S LAPTOP:
+	// 3. Validate subdomain format & reserved keywords.
+	if !isValidSubdomain(hello.DesiredSubdomain) {
+		errMsg := fmt.Sprintf("invalid or reserved subdomain '%s': must be 3-30 lowercase alphanumeric chars", hello.DesiredSubdomain)
+		sendAuthErr(conn, errMsg, true)
+		return nil, nil, errors.New(errMsg)
+	}
 
-1. HOW THE STRING IS CONSTRUCTED:
-   assignedURL := fmt.Sprintf("https://%s.%s", hello.DesiredSubdomain, domainRoot)
-   - hello.DesiredSubdomain = "rahul-app" (chosen by the user)
-   - domainRoot             = "tunnel.dev" (our server's root domain)
-   - Result                 = "https://rahul-app.tunnel.dev"
+	// 4. Enforce persistent subdomain ownership (prevents subdomain hijacking).
+	if err := st.ClaimSubdomain(dbCtx, hello.DesiredSubdomain, principal.UserID); err != nil {
+		if errors.Is(err, store.ErrSubdomainTaken) {
+			errMsg := fmt.Sprintf("subdomain '%s' is already owned by another user", hello.DesiredSubdomain)
+			sendAuthErr(conn, errMsg, true)
+			return nil, nil, errors.New(errMsg)
+		}
+		errMsg := "internal error claiming subdomain"
+		sendAuthErr(conn, errMsg, false)
+		return nil, nil, fmt.Errorf("%s: %w", errMsg, err)
+	}
 
-2. HOW DOES ANYONE ON THE INTERNET CONNECT TO OUR SERVER USING THIS URL?
-   Step A: Wildcard DNS Record (*.tunnel.dev)
-   - In Cloudflare or GoDaddy, we set a Wildcard DNS A-Record:
-     Host: *.tunnel.dev  ->  IP: [Our Server's Public IP, e.g. 159.89.123.45]
-   - This guarantees that whether someone opens "rahul-app.tunnel.dev", "apoorv.tunnel.dev",
-     or anything.tunnel.dev, the DNS system sends their browser directly to our server's IP!
+	// 5. Reply with AssignedURL + AssignedSubdomain.
+	assignedURL := fmt.Sprintf("https://%s.%s", hello.DesiredSubdomain, domainRoot)
+	resp := protocol.AuthResponseMessage{
+		Type:              protocol.MsgAuthOK,
+		Success:           true,
+		AssignedURL:       assignedURL,
+		AssignedSubdomain: hello.DesiredSubdomain,
+		ServerTime:        time.Now().Unix(),
+	}
+	if err := protocol.WriteMessage(conn, resp); err != nil {
+		return nil, nil, fmt.Errorf("failed to send handshake response: %w", err)
+	}
 
-3. HOW DOES OUR SERVER KNOW WHICH LAPTOP TO FORWARD THE REQUEST TO?
-   Step B: HTTP "Host" Header
-   - When a browser makes an HTTP request to "https://rahul-app.tunnel.dev/api/users",
-     the browser sends an HTTP header:
-     Host: rahul-app.tunnel.dev
-
-   Step C: The In-Memory Routing Table (Tunnel Registry)
-   - When PerformHandshake succeeds, our server saves a mapping in memory:
-     registry["rahul-app"] = Rahul's active TCP connection
-   - When our server's public HTTP proxy receives an incoming request for "rahul-app",
-     it looks up registry["rahul-app"] and forwards the HTTP bytes down Rahul's open
-     TCP socket straight to his laptop running localhost:3000!
-*/
+	return hello, principal, nil
+}
