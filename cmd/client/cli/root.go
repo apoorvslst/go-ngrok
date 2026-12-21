@@ -12,6 +12,9 @@ var (
 	subdomain     string
 	token         string
 	inspectorPort int
+	hostHeader  string
+	useTLS      bool
+	tlsInsecure bool
 )
 
 var rootCmd = &cobra.Command{
@@ -39,5 +42,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&subdomain, "subdomain", "d", "gaurav", "Custom subdomain request")
 	rootCmd.PersistentFlags().StringVarP(&token, "token", "t", "dev-secret-token", "Authentication token")
 	rootCmd.PersistentFlags().IntVar(&inspectorPort, "inspector", 4040, "Local inspector port")
+	rootCmd.PersistentFlags().StringVar(&hostHeader, "host-header", "", "Rewrite HTTP Host header for local app (e.g. localhost:5173)")
+	rootCmd.PersistentFlags().BoolVar(&useTLS, "tls", false, "Connect to tunnel server over TLS")
+	rootCmd.PersistentFlags().BoolVar(&tlsInsecure, "tls-insecure", false, "Skip TLS certificate verification (self-signed/staging only)")
 }
 

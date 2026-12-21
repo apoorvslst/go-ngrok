@@ -5,15 +5,35 @@ import (
 	"io"
 	"net"
 	"os"
+	"time"
+	"crypto/tls"
 )
 
 // client connection open krra
-func Connect(addr string) (net.Conn, error) {
-	conn, err := net.Dial("tcp", addr)
+func Connect(addr string) (net.Conn, error){
+        return ConnectWithOptions(addr,false,false)
+}
+// ConnectWithOptions connects to the tunnel server using optional TLS encryption.
+func ConnectWithOptions(addr string, useTLS bool, insecureSkipVerify bool) (net.Conn, error) {
+	dialer:= &net.Dialer{
+		Timeout:10*time.Second,
+	}
+if !useTLS{
+	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
 	fmt.Printf("connected to %s successfully\n", addr)
+	return conn, nil
+}
+tlsCfg := &tls.Config{
+	MinVersion : tls.VersionTLS12,  // latest edition of TLS
+	InsecureSkipVerify:insecureSkipVerify,
+}
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("tls connection failed: %w", err)
+	}
 	return conn, nil
 }
 

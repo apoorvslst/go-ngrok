@@ -32,6 +32,7 @@ var httpCmd = &cobra.Command{
 
 		localTarget := fmt.Sprintf("localhost:%d", port)
 		inspectorAddr := fmt.Sprintf(":%d", inspectorPort)
+		cfg := config.LoadClientConfig(serverAddr, token, port, subdomain, hostHeader, "", inspectorAddr)
 
 		config.SetupLogger(true)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -41,7 +42,7 @@ var httpCmd = &cobra.Command{
 		inspectorStorage := inspector.NewRingBuffer(100)
 		forwarder.SetInspectorStorage(inspectorStorage)
 
-		inspectorServer := inspector.NewServer(inspectorAddr, inspectorStorage, localTarget)
+		inspectorServer := inspector.NewServer(cfg.Inspector, inspectorStorage, localTarget)
 		go func() {
 			if err := inspectorServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				slog.Error("inspector web server stopped with error", "err", err)
@@ -56,24 +57,38 @@ var httpCmd = &cobra.Command{
 			MaxRetries: 0, // 0 = retry forever until user presses Ctrl+C
 		}
 
-		slog.Info("GoNgrok Client starting with Cobra CLI...", "subdomain", subdomain, "target", localTarget, "server", serverAddr)
+		slog.Info("GoNgrok Client starting with Cobra CLI...",
+			"subdomain", cfg.Subdomain,
+			"target", localTarget,
+			"server", cfg.ServerAddr,
+			"tls", useTLS,
+		)
 
 		// 3. Auto-Reconnect Engine
 		err = client.RetryWithBackoff(ctx, bCfg, "tunnel-client", func() error {
-			conn, err := client.Connect(serverAddr)
+			conn, err := client.ConnectWithOptions(cfg.ServerAddr, useTLS, tlsInsecure)
 			if err != nil {
 				return fmt.Errorf("connection error: %w", err)
 			}
 			defer conn.Close()
 
-			authResp, err := client.PerformClientHandshake(conn, token, subdomain)
+			authResp, err := client.PerformClientHandshake(conn, cfg.Token, cfg.Subdomain)
 			if err != nil {
 				return fmt.Errorf("handshake failed: %w", err)
 			}
 
-			dashboard := telemetry.NewTerminalDashboard(subdomain, "http://"+localTarget, authResp.AssignedURL)
+			activeSubdomain := cfg.Subdomain
+			if authResp.AssignedSubdomain != "" {
+				activeSubdomain = authResp.AssignedSubdomain
+			}
+
+			dashboard := telemetry.NewTerminalDashboard(activeSubdomain, "http://"+localTarget, authResp.AssignedURL)
 			dashboard.RenderBanner()
 			fmt.Println("Press Ctrl+C to quit.")
+
+			dashCtx, dashCancel := context.WithCancel(ctx)
+			defer dashCancel()
+			go dashboard.StartLiveLoop(dashCtx, 2*time.Second)
 
 			session, err := client.NewYamuxClientSession(conn)
 			if err != nil {
@@ -82,13 +97,16 @@ var httpCmd = &cobra.Command{
 			defer session.Close()
 
 			slog.Info("Yamux client session ready. Forwarding traffic to local app...")
-			client.ListenForServerStreams(session, localTarget)
+			client.ListenForServerStreamsWithHost(session, localTarget, cfg.HostHeader)
 
 			return fmt.Errorf("connection lost, initiating reconnect...")
 		})
 
-		if err != nil && err != context.Canceled {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("client terminated with error", "err", err)
+			if errors.Is(err, client.ErrPermanent) {
+				return err
+			}
 		} else {
 			slog.Info("client gracefully stopped.")
 		}
