@@ -28,28 +28,40 @@ type ClientConfig struct{
 }
 // resolveValue applies priority ----- flag > .env setup > default fallback 
 
-func resolveValue(flagVal string,envKey string,defaultVal string)string{
+func resolveValue(flagVal string,envKey string,fileVal string,defaultVal string)string{
 	if flagVal != "" && flagVal != defaultVal{
 		return flagVal
 	}
 	if envVal := os.Getenv(envKey);envVal != ""{
 		return envVal
 	}
+	if fileVal!="" {
+		return fileVal
+	}
 	if flagVal != ""{
 		return flagVal
 	}
 	return defaultVal	
  }
-
- func LoadClientConfig(flagServer,flagToken string,flagPort int,flagSubdomain,flagHostHeader, flagBasicAuth, flagInspector string) ClientConfig{
+// LoadClientConfigFrom merges Flags > Env > UserConfig File > Defaults.
+ func LoadClientConfigFrom(userCfg UserConfig,flagServer,flagToken string,flagPort int,flagSubdomain,flagHostHeader, flagBasicAuth, flagInspector string) ClientConfig{
 	return ClientConfig{
-		ServerAddr: resolveValue(flagServer, "TUNNEL_SERVER", DefaultServerAddr),
-		Token:      resolveValue(flagToken, "TUNNEL_TOKEN", DefaultAuthToken),
+		ServerAddr: resolveValue(flagServer, "TUNNEL_SERVER",userCfg.Server, DefaultServerAddr),
+		Token:      resolveValue(flagToken, "TUNNEL_TOKEN", userCfg.AuthToken,DefaultAuthToken),
 		LocalPort:  flagPort,
-		Subdomain:  resolveValue(flagSubdomain, "TUNNEL_SUBDOMAIN", ""),
-		HostHeader: resolveValue(flagHostHeader, "TUNNEL_HOST_HEADER", ""),
-		BasicAuth:  resolveValue(flagBasicAuth, "TUNNEL_BASIC_AUTH", ""),
-		Inspector:  resolveValue(flagInspector, "TUNNEL_INSPECTOR", DefaultInspector),
-
+		Subdomain:  resolveValue(flagSubdomain, "TUNNEL_SUBDOMAIN", "",""),
+		HostHeader: resolveValue(flagHostHeader, "TUNNEL_HOST_HEADER","", ""),
+		BasicAuth:  resolveValue(flagBasicAuth, "TUNNEL_BASIC_AUT","", ""),
+		Inspector:  resolveValue(flagInspector, "TUNNEL_INSPECTOR","", DefaultInspector),
 	}
  }
+// LoadClientConfig reads ~/.tunnel.yaml automatically and applies full precedence.
+func LoadClientConfig(flagServer, flagToken string, flagPort int, flagSubdomain, flagHostHeader, flagBasicAuth, flagInspector string) ClientConfig {
+	var userCfg UserConfig
+	if path, err := DefaultConfigPath(); err == nil {
+		if loaded, err := LoadUserConfig(path); err == nil {
+			userCfg = loaded
+		}
+	}
+	return LoadClientConfigFrom(userCfg, flagServer, flagToken, flagPort, flagSubdomain, flagHostHeader, flagBasicAuth, flagInspector)
+}
