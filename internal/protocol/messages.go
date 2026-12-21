@@ -20,6 +20,7 @@ const (
 	MsgPong MessageType = "PONG"
 )
 
+
 // HelloMessage is the initial payload sent by the client.
 type HelloMessage struct {
 	Type             MessageType `json:"type"`
@@ -34,6 +35,9 @@ type AuthResponseMessage struct {
 	Type         MessageType `json:"type"`
 	Success      bool        `json:"success"`
 	AssignedURL  string      `json:"assigned_url,omitempty"`
+    AssignedSubdomain string      `json:"assigned_subdomain,omitempty"`
+	Fatal             bool        `json:"fatal,omitempty"` //Fatal: Server batata hai ki error permanent hai (client retry na kare).
+
 	ErrorMessage string      `json:"error_message,omitempty"`
 	ServerTime   int64       `json:"server_time"`
 }

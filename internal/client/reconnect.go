@@ -19,8 +19,11 @@ import (
 	"math"
 	"math/rand"
 	 "time"
+	 "errors"
 )
 // BackoffConfig controls retry parameters.
+//// ErrPermanent wraps errors that must not be retried (e.g. invalid token or owned subdomain).
+var ErrPermanent = errors.New("permanent Error")
 type BackoffConfig struct{
 	BaseDelay time.Duration   // 1*time.Second
 	MaxDelay time.Duration    // 30*time.Second
@@ -34,6 +37,7 @@ func RetryWithBackoff(ctx context.Context,cfg BackoffConfig,opName string,op fun
 		if err== nil{
 			return nil
 		}
+		if errors.Is(err,ErrPermanent){	return err  }
 // Agar user ne Ctrl+C daba diya hai toh retry loop band karo
 		if ctx.Err()!=nil{
 			return ctx.Err()
