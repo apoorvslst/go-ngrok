@@ -16,12 +16,14 @@ import (
 	"github.com/apoorvslst/go-ngrok/internal/server/router"     // Extracts subdomain from HTTP Host header
 )
 
-// ProxyConfig configures per-tunnel concurrency limits, rate limits, and grace periods.
+// ProxyConfig controls per-tunnel safety limits.
+// In practice, these keep one noisy visitor or slow local server from dragging
+// down every other developer sharing the same relay box.
 type ProxyConfig struct {
-	MaxStreams  int
-	RateLimit   float64
-	RateBurst   float64
-	GracePeriod time.Duration
+	MaxStreams  int           // Hard cap on concurrent in-flight HTTP/WS streams per subdomain
+	RateLimit   float64       // Token bucket refill speed (requests/sec sustained)
+	RateBurst   float64       // Short-term spike allowance before returning 429
+	GracePeriod time.Duration // How long to hold a subdomain after a sudden laptop disconnect
 }
 
 // DefaultProxyConfig returns safe production defaults.
@@ -34,14 +36,18 @@ func DefaultProxyConfig() ProxyConfig {
 	}
 }
 
-// TunnelProxy handles visitor HTTP + WebSocket requests, owning its own
-// rate limiter and per-tunnel semaphore map so stale keys can be evicted cleanly.
+// TunnelProxy routes public visitor HTTP and WebSocket traffic into the right
+// developer's Yamux session. Each instance owns its rate limiter and semaphore
+// map (instead of globals) so expired tunnels can be evicted cleanly without
+// leaking memory over weeks of uptime.
 type TunnelProxy struct {
 	reg        *registry.Registry
 	rootDomain string
 	cfg        ProxyConfig
 	limiter    *limiter.RateLimiter
 
+	// RWMutex lets thousands of requests read semaphores concurrently; we only
+	// take the write lock the first time a subdomain appears or gets evicted.
 	semMu      sync.RWMutex
 	semaphores map[string]*StreamSemaphore
 }
@@ -111,10 +117,14 @@ func (tp *TunnelProxy) EvictTunnel(subdomain string) {
 	tp.semMu.Unlock()
 }
 
-// injectForwardedHeaders stamps standard proxy headers onto req before forwarding
-// down the Yamux stream so the developer's local app knows the real visitor IP,
-// original public Host, and whether the visitor arrived over HTTPS.
+// injectForwardedHeaders copies real visitor details onto the proxied request.
+// Without these headers, the developer's local app only sees the tunnel pipe
+// (127.0.0.1 over plain http), which breaks Secure cookies, IP-based rate
+// limits, and webhook audit logs.
 func injectForwardedHeaders(req *http.Request, incoming *http.Request) {
+	// net.SplitHostPort strips the ephemeral ":port" suffix from RemoteAddr.
+	// If Caddy or an upstream load balancer already set X-Forwarded-For, append
+	// instead of overwriting so the full proxy chain stays intact.
 	if clientIP, _, err := net.SplitHostPort(incoming.RemoteAddr); err == nil && clientIP != "" {
 		if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
 			req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
@@ -126,12 +136,15 @@ func injectForwardedHeaders(req *http.Request, incoming *http.Request) {
 		}
 	}
 
+	// Preserve HTTPS status from direct TLS (r.TLS != nil) or from Caddy's header.
 	if incoming.TLS != nil || incoming.Header.Get("X-Forwarded-Proto") == "https" {
 		req.Header.Set("X-Forwarded-Proto", "https")
 	} else if req.Header.Get("X-Forwarded-Proto") == "" {
 		req.Header.Set("X-Forwarded-Proto", "http")
 	}
 
+	// Save the public hostname before the client forwarder rewrites Host to
+	// localhost:<port> (needed so dev servers like Vite accept the request).
 	if req.Header.Get("X-Forwarded-Host") == "" && incoming.Host != "" {
 		req.Header.Set("X-Forwarded-Host", incoming.Host)
 	}
@@ -198,6 +211,9 @@ func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// sync.Once ensures the semaphore slot and ActiveStreams gauge are decremented
+	// exactly once, even though either the WebSocket goroutine or defer below may
+	// run cleanup depending on which branch handles the request.
 	metrics.ActiveStreams.WithLabelValues(subdomain).Inc()
 	var releaseOnce sync.Once
 	releaseFn := func() {
@@ -207,18 +223,25 @@ func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// 7. WebSocket Upgrade branch
+	// WebSockets cannot go through standard ReverseProxy because they switch from
+	// HTTP to a raw two-way byte stream after "101 Switching Protocols".
+	// Once HandleWebSocketHijack returns true, it owns calling releaseFn().
 	injectForwardedHeaders(r, r)
 	if HandleWebSocketHijack(rw, r, tunnel.Session, subdomain, reqID, releaseFn) {
 		return
 	}
 	defer releaseFn()
 
-	// 8. ReverseProxy with custom DialContext (Yamux stream) + explicit stall timeouts
+	// reqDone stops the stream-cancel watcher goroutine below as soon as the
+	// request returns normally; otherwise slow/cancelled contexts could pile up
+	// idle watcher goroutines in memory.
 	reqDone := make(chan struct{})
 	defer close(reqDone)
 
 	proxy := &httputil.ReverseProxy{
+		// FlushInterval -1 calls Flush() after every write so SSE, chunked
+		// responses, and AI token streams arrive in real time instead of stalling
+		// inside a buffer.
 		FlushInterval: -1,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -227,8 +250,16 @@ func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			injectForwardedHeaders(req, r)
 		},
 		Transport: &http.Transport{
-			DisableKeepAlives:     true,
+			// Open a fresh Yamux stream per HTTP request rather than pooling: reusing
+			// a half-closed virtual stream causes flaky EOF/502 errors, and opening
+			// a Yamux stream is cheap (no TCP handshake).
+			DisableKeepAlives: true,
+			// If a local app accepts the connection and hangs before sending even
+			// status headers, abort after 30s instead of tying up a goroutine forever.
 			ResponseHeaderTimeout: 30 * time.Second,
+			// Override DialContext so ReverseProxy sends traffic over the client's
+			// existing Yamux session instead of trying to net.Dial the laptop directly
+			// (which is unreachable behind home Wi-Fi/NAT or 4G CGNAT).
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				stream, err := tunnel.Session.OpenStream()
 				if err != nil {
@@ -239,9 +270,11 @@ func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				go func() {
 					select {
 					case <-ctx.Done():
+						// Visitor closed their tab/connection early: tear down the stream
+						// so the local app stops doing wasted work.
 						_ = stream.Close()
 					case <-reqDone:
-						// Request finished normally — exit goroutine immediately, zero leak!
+						// Request finished normally — exit goroutine immediately.
 					}
 				}()
 
@@ -263,3 +296,25 @@ func (tp *TunnelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	proxy.ServeHTTP(rw, r)
 }
+
+/*
+Real-world flow (visitor opens https://rahul.tunnel.dev/checkout):
+
+Because Rahul's laptop sits behind home Wi-Fi/NAT, our server cannot dial his
+laptop directly. Instead, this handler runs every visitor request through six
+quick checkpoints before sending it down Rahul's already-open Yamux pipe:
+
+  1. Extract subdomain ("rahul") from the Host header.
+  2. Rate limiter: like a bouncer capping how fast a visitor can knock (429 if spammy).
+  3. Registry lookup: find Rahul's active tunnel (404 if offline).
+  4. Basic Auth: if Rahul locked his URL with a password, ask the browser for it (401).
+  5. Grace check: if Rahul's Wi-Fi just blinked, return 503 so callers know to retry
+     instead of claiming his subdomain is gone.
+  6. Stream semaphore: like a restaurant with N seats; if all seats are full, turn
+     extra requests away immediately (503) so Rahul's laptop doesn't freeze.
+
+Then ReverseProxy swaps out normal TCP dialing (DialContext) for
+tunnel.Session.OpenStream(), stamps X-Forwarded-* headers so Rahul's app still
+knows the visitor's real IP and HTTPS scheme, and flushes every chunk right away
+so streaming responses feel instant.
+*/

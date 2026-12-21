@@ -89,9 +89,11 @@ func HandleWebSocketHijack(
 		return true
 	}
 
-	// 3. Run the long-lived bidirectional pipe in a background goroutine.
-	// Once Hijack() succeeds, http.Server steps out (and cancels r.Context() when ServeHTTP
-	// returns), so this goroutine owns closing both sockets and calling releaseFn().
+	// Real-world example: Vite HMR, live chat, or drone GPS telemetry starts as a
+	// normal HTTP request with "Connection: Upgrade" and "Upgrade: websocket".
+	// After Hijack(), http.Server stops managing this socket (and cancels
+	// r.Context() when ServeHTTP returns), so this goroutine owns both sockets
+	// and must call releaseFn() when either side disconnects.
 	go func() {
 		defer clientConn.Close()
 		defer stream.Close()
@@ -99,13 +101,16 @@ func HandleWebSocketHijack(
 			defer releaseFn()
 		}
 
-		// Forward the initial HTTP Upgrade handshake (e.g. GET /ws + Sec-WebSocket-Key)
+		// Replay the original HTTP Upgrade request (including Sec-WebSocket-Key)
+		// onto the Yamux stream so the local app completes the 101 handshake.
 		if err := r.Write(stream); err != nil {
 			slog.Error("failed to write websocket upgrade request to stream", "subdomain", subdomain, "request_id", reqID, "err", err)
 			return
 		}
 
-		// Flush any extra bytes Go's HTTP reader already buffered ahead in brw
+		// If the visitor sent bytes right behind the HTTP headers, Go's HTTP parser
+		// may already have read them into brw. Forward those buffered bytes first so
+		// the opening WebSocket frame is not silently lost.
 		if brw != nil && brw.Reader.Buffered() > 0 {
 			buffered := make([]byte, brw.Reader.Buffered())
 			if n, readErr := brw.Read(buffered); readErr == nil && n > 0 {
@@ -113,19 +118,39 @@ func HandleWebSocketHijack(
 			}
 		}
 
-		// 4. Bidirectional raw pipe: Visitor <-> Yamux Stream
+		// Copy raw bytes in both directions until either side hangs up.
+		// Buffered channel (cap 2) lets the second io.Copy exit cleanly without
+		// blocking forever on a channel send after we return.
 		errChan := make(chan error, 2)
 		go func() {
-			_, e := io.Copy(stream, clientConn) // Visitor -> Laptop
+			_, e := io.Copy(stream, clientConn)
 			errChan <- e
 		}()
 		go func() {
-			_, e := io.Copy(clientConn, stream) // Laptop -> Visitor
+			_, e := io.Copy(clientConn, stream)
 			errChan <- e
 		}()
 
+		// Wait for the first direction to finish/error; deferred Closes tear down
+		// the other half immediately so this goroutine doesn't linger.
 		<-errChan
 	}()
 
 	return true
 }
+
+/*
+Real-world picture (WebSockets vs normal HTTP):
+
+Normal HTTP is like sending postcards: one request goes in, one reply comes back,
+and the exchange is done. Features like Vite hot-reload, live chat, or drone GPS
+telemetry need an open phone call instead, where both sides can talk anytime.
+
+When a browser asks for that upgrade ("Connection: Upgrade", "Upgrade: websocket"):
+  1. We open a dedicated Yamux stream to the developer's laptop.
+  2. We call Hijack() so Go's HTTP server steps aside and hands us the raw socket.
+  3. We forward the original HTTP Upgrade request (plus any bytes already buffered
+     in brw) so the laptop's app can reply "101 Switching Protocols".
+  4. Two io.Copy goroutines relay bytes in both directions until either side hangs up,
+     then deferred closes clean up both sockets and free the semaphore slot.
+*/

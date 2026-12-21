@@ -56,6 +56,10 @@ func isValidSubdomain(sub string) bool {
 	return true
 }
 
+// sendAuthErr tells the client why the handshake was rejected.
+// fatal=true means retrying won't help (bad token, invalid/taken subdomain), so
+// the client aborts immediately instead of hammering the server in a backoff loop.
+// fatal=false means a temporary server/DB hiccup where retrying later makes sense.
 func sendAuthErr(conn net.Conn, msg string, fatal bool) {
 	_ = protocol.WriteMessage(conn, protocol.AuthResponseMessage{
 		Type:         protocol.MsgAuthErr,
@@ -83,7 +87,9 @@ func PerformHandshakeWithStore(
 	st store.Store,
 	domainRoot string,
 ) (*protocol.HelloMessage, *store.AuthPrincipal, error) {
-	// 5-second read deadline protects against Slowloris attacks.
+	// Close the socket if a client opens TCP to :9000 and never finishes sending HELLO.
+	// Clearing the deadline on return matters because the same conn is handed to Yamux
+	// for a long-lived session afterward.
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
@@ -98,7 +104,8 @@ func PerformHandshakeWithStore(
 		return nil, nil, errors.New(errMsg)
 	}
 
-	// Bound database auth + claim checks inside a 5-second context timeout.
+	// Cap DB round trips so a stalled Postgres connection can't park handshake
+	// goroutines indefinitely.
 	dbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -149,3 +156,18 @@ func PerformHandshakeWithStore(
 
 	return hello, principal, nil
 }
+
+/*
+Real-world picture (check-in desk before opening a tunnel):
+
+When a laptop connects to :9000, it must pass four checks before we let it carry
+any traffic:
+  1. Deadline & HELLO frame: if the caller connects and stalls for 5 seconds, hang up.
+  2. Token check: hash the key with SHA-256 and look it up in the store (the raw key
+     is never stored or logged). Bad or revoked keys fail with fatal=true so the
+     client stops retrying immediately.
+  3. Subdomain check: if the user left it blank, pick a readable name like
+     "clever-falcon-42". Reject bad characters or reserved names like "admin".
+  4. Ownership check: ensure nobody else already owns that subdomain. Only a
+     temporary server/DB hiccup returns fatal=false so the client knows to retry.
+*/

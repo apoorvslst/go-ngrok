@@ -70,8 +70,9 @@ func (p *PostgresStore) ValidateToken(ctx context.Context, rawToken string) (*Au
 
 // ClaimSubdomain atomically claims subdomain for userID, or verifies existing ownership.
 func (p *PostgresStore) ClaimSubdomain(ctx context.Context, subdomain string, userID int64) error {
-	// Atomic INSERT ON CONFLICT DO NOTHING avoids race conditions when two users
-	// try to claim the same subdomain at the exact same millisecond.
+	// If two developers request "demo" at the exact same millisecond, Postgres's
+	// PRIMARY KEY constraint lets only one INSERT win and silently skips the other
+	// (no error, no half-written state). We then read back who owns the row.
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO subdomains (name, user_id)
 		VALUES ($1, $2)
@@ -131,9 +132,13 @@ func (p *PostgresStore) CreateUserAndToken(ctx context.Context, email string) (s
 	if err != nil {
 		return "", 0, fmt.Errorf("begin tx failed: %w", err)
 	}
+	// Rollback is a safe no-op once tx.Commit succeeds; if anything fails earlier
+	// (e.g. token insert fails), we never leave an orphan user row behind.
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var userID int64
+	// DO UPDATE is a no-op write that lets RETURNING id still hand back the existing
+	// user's id when the email already exists (plain DO NOTHING returns no row).
 	err = tx.QueryRow(ctx, `
 		INSERT INTO users (email) VALUES ($1)
 		ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
@@ -156,7 +161,8 @@ func (p *PostgresStore) CreateUserAndToken(ctx context.Context, email string) (s
 	return rawToken, userID, nil
 }
 
-// RevokeToken marks an API token as revoked immediately.
+// RevokeToken soft-revokes an API key by stamping revoked_at instead of deleting
+// the row, keeping historical audit records in tunnel_sessions intact.
 func (p *PostgresStore) RevokeToken(ctx context.Context, tokenID int64) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL
@@ -169,3 +175,17 @@ func (p *PostgresStore) RevokeToken(ctx context.Context, tokenID int64) error {
 	}
 	return nil
 }
+
+/*
+Real-world picture (why Postgres is designed this way):
+
+Think of this database as a locked ledger rather than a password notebook:
+  - Tokens are stored only as SHA-256 hashes, so even a full DB leak does not hand
+    attackers usable API keys.
+  - Subdomain claiming relies on Postgres's PRIMARY KEY with ON CONFLICT DO NOTHING,
+    so two users racing for "demo" at the same instant can never overwrite each other.
+  - Revoking a token sets revoked_at instead of deleting the row, locking the key out
+    immediately while keeping past connection logs in tunnel_sessions intact.
+  - A connection pool (pgxpool) reuses DB connections across goroutines instead of
+    paying a fresh TCP/TLS setup cost on every handshake.
+*/

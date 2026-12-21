@@ -27,7 +27,8 @@ func StartListener(ctx context.Context, addr string, st store.Store, domainRoot 
 
 	var wg sync.WaitGroup
 
-	// Background goroutine to close listener when context is cancelled (graceful shutdown)
+	// Clear the connection listener when ctx cancels so listener.Accept() unblocks
+	// immediately instead of hanging until one more laptop connects.
 	go func() {
 		<-ctx.Done()
 		slog.Info("shutting down control listener...")
@@ -77,7 +78,9 @@ func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domain
 	}
 	defer session.Close()
 
-	// 3. Reattach from grace period if applicable, otherwise register new tunnel
+	// Try Reattach first so a laptop that blinked off Wi-Fi within the 45s grace
+	// window seamlessly picks up its held subdomain instead of getting rejected as
+	// "already registered".
 	err = reg.Reattach(hello.DesiredSubdomain, hello.Token, session, remoteAddr)
 	if err != nil {
 		if regErr := reg.Register(hello.DesiredSubdomain, session, remoteAddr, hello.Token); regErr != nil {
@@ -86,10 +89,11 @@ func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domain
 		}
 	}
 
-	// Save optional visitor Basic Auth credentials ("user:pass") from client handshake
+	// Store optional visitor Basic Auth credentials ("user:pass") from client handshake.
 	reg.SetBasicAuth(hello.DesiredSubdomain, hello.BasicAuth)
 
-	// 4. Record tunnel session in Store (Postgres / Memory) and close it on disconnect
+	// Record session lifecycle in Postgres/Memory using background context on close,
+	// because ctx may already be cancelled when the server itself is shutting down.
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	sessionID, sessErr := st.StartSession(dbCtx, principal.TokenID, hello.DesiredSubdomain)
 	dbCancel()
@@ -124,3 +128,17 @@ func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domain
 		"subdomain", hello.DesiredSubdomain,
 	)
 }
+
+/*
+Real-world picture (the laptop check-in door on :9000):
+
+Visitors use :8080; developer laptops connect outbound to :9000 so home Wi-Fi
+routers and 4G/5G firewalls don't block them. For each laptop connection:
+  1. Run the auth and subdomain-ownership handshake.
+  2. Upgrade the single TCP socket into a Yamux session so hundreds of requests
+     can share that one pipe side by side.
+  3. Reattach to an existing grace-period slot (if the laptop just recovered from
+     a brief network drop) or register a fresh tunnel entry.
+  4. Record the session start in the store, wait until the laptop disconnects,
+     then mark the session ended and hold the subdomain for 45 seconds.
+*/

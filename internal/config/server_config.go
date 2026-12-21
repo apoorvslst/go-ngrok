@@ -82,7 +82,9 @@ func MaskSecret(s string) string {
 	return s[:4] + "***" + s[len(s)-3:]
 }
 
-// MaskDSN replaces the password inside a Postgres connection URL with "***".
+// MaskDSN replaces only the password inside a Postgres URL with "***" so startup
+// logs remain safe to share or paste into bug reports. url.Parse handles special
+// characters and query strings more reliably than naive string splitting.
 func MaskDSN(dsn string) string {
 	if dsn == "" {
 		return "(in-memory dev store)"
@@ -116,6 +118,9 @@ func (c ServerConfig) PrintBanner() {
 	fmt.Println("============================================================")
 }
 
+// envStr/envInt/envFloat/envDuration implement CLI flag > env var > default.
+// Trade-off: comparing flagVal != defVal is simple and dependency-free, though
+// explicitly passing the exact default value on the CLI won't override a set env var.
 func envStr(key, flagVal, defVal string) string {
 	if flagVal != defVal {
 		return flagVal
@@ -161,3 +166,15 @@ func envDuration(key string, flagVal, defVal time.Duration) time.Duration {
 	}
 	return flagVal
 }
+
+/*
+Real-world picture (settings as knobs instead of hardcoded constants):
+
+Instead of editing Go code every time you move from your laptop to a cloud server,
+ports, domains, and limits are resolved in one predictable order:
+  CLI flag  >  environment variable  >  safe default.
+
+Flags are handy for quick local runs (e.g. -domain local.dev), while env vars fit
+Docker and cloud deployments. On startup, PrintBanner shows active settings with
+secrets masked (MaskSecret/MaskDSN) so passwords never leak into shared logs.
+*/
