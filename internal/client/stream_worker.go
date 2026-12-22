@@ -19,20 +19,24 @@ Aur Client use turant go handleIncomingStream(stream) bolkar ek worker goroutine
 aur khud wapas agle stream ke intezaar mein so jata hai!*/
 // ListenForServerStreams accepts virtual streams initiated by the server over the Yamux session.
 func ListenForServerStreams(session *yamux.Session,localTargetAddr string) {
-	for {
+		ListenForServerStreamsWithHost(session, localTargetAddr, "")
+}
+func ListenForServerStreamsWithHost(session *yamux.Session, localTargetAddr string, hostHeader string) {
+		for {
 		// 1. Blocks until server forwards a visitor request via a new virtual stream
 		stream, err := session.AcceptStream()
 		if err != nil {
 			slog.Info("yamux session closed by server, stopping stream listener", "err", err)
 			return
 		}
-
 		slog.Info("accepted new incoming virtual stream from server",
 			"stream_id", stream.StreamID(),
 		)
-
-		// 2. Har stream ko parallel goroutine mein handle karo
-		go forwarder.ForwardToLocal(stream, localTargetAddr)
+		if hostHeader != "" {
+			go forwarder.ForwardWithHostRewrite(stream, localTargetAddr, hostHeader)
+		} else {
+			go forwarder.ForwardToLocal(stream, localTargetAddr)
+		}
 	}
 }
 
