@@ -1,0 +1,13 @@
+*.{$TUNNEL_DOMAIN} {
+    tls {
+        dns cloudflare {$CLOUDFLARE_API_TOKEN}
+    }
+
+    reverse_proxy tunneld:8080 {
+        # Disable response buffering so SSE, AI streams, and WebSockets flush immediately
+        flush_interval -1
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

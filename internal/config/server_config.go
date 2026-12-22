@@ -19,6 +19,8 @@ type ServerConfig struct {
 	PostgresDSN string
 	StaticToken string
 	AdminToken  string
+	TLSCert     string
+	TLSKey      string
 	MaxStreams  int
 	RateLimit   float64
 	RateBurst   float64
@@ -36,6 +38,8 @@ func LoadServerConfig() ServerConfig {
 		defDSN        = ""
 		defToken      = "dev-secret-token"
 		defAdminTok   = "dev-admin-token"
+		defTLSCert    = ""
+		defTLSKey     = ""
 		defMaxStreams = 1000
 		defRateLimit  = 500.0
 		defRateBurst  = 1000.0
@@ -50,6 +54,8 @@ func LoadServerConfig() ServerConfig {
 	flag.StringVar(&cfg.PostgresDSN, "dsn", defDSN, "PostgreSQL DSN (empty = in-memory dev store)")
 	flag.StringVar(&cfg.StaticToken, "token", defToken, "Fallback dev token when using in-memory store")
 	flag.StringVar(&cfg.AdminToken, "admin-token", defAdminTok, "Bearer token protecting /debug/pprof/")
+	flag.StringVar(&cfg.TLSCert, "tls-cert", defTLSCert, "Path to TLS certificate file for control listener (:9000)")
+	flag.StringVar(&cfg.TLSKey, "tls-key", defTLSKey, "Path to TLS private key file for control listener (:9000)")
 	flag.IntVar(&cfg.MaxStreams, "max-streams", defMaxStreams, "Max concurrent streams per tunnel")
 	flag.Float64Var(&cfg.RateLimit, "rate-limit", defRateLimit, "Per-subdomain token bucket refill rate (req/sec)")
 	flag.Float64Var(&cfg.RateBurst, "rate-burst", defRateBurst, "Per-subdomain token bucket burst capacity")
@@ -63,6 +69,8 @@ func LoadServerConfig() ServerConfig {
 	cfg.PostgresDSN = envStr("TUNNEL_POSTGRES_DSN", cfg.PostgresDSN, defDSN)
 	cfg.StaticToken = envStr("TUNNEL_STATIC_TOKEN", cfg.StaticToken, defToken)
 	cfg.AdminToken = envStr("TUNNEL_ADMIN_TOKEN", cfg.AdminToken, defAdminTok)
+	cfg.TLSCert = envStr("TUNNEL_TLS_CERT", cfg.TLSCert, defTLSCert)
+	cfg.TLSKey = envStr("TUNNEL_TLS_KEY", cfg.TLSKey, defTLSKey)
 	cfg.MaxStreams = envInt("TUNNEL_MAX_STREAMS", cfg.MaxStreams, defMaxStreams)
 	cfg.RateLimit = envFloat("TUNNEL_RATE_LIMIT", cfg.RateLimit, defRateLimit)
 	cfg.RateBurst = envFloat("TUNNEL_RATE_BURST", cfg.RateBurst, defRateBurst)
@@ -115,6 +123,11 @@ func (c ServerConfig) PrintBanner() {
 	fmt.Printf("Grace Period:        %s\n", c.GracePeriod)
 	fmt.Printf("Auth Store:          %s\n", MaskDSN(c.PostgresDSN))
 	fmt.Printf("Admin Token:         %s\n", MaskSecret(c.AdminToken))
+	if c.TLSCert != "" && c.TLSKey != "" {
+		fmt.Printf("Control TLS:         enabled (%s)\n", c.TLSCert)
+	} else {
+		fmt.Printf("Control TLS:         disabled (plaintext TCP - dev only)\n")
+	}
 	fmt.Println("============================================================")
 }
 

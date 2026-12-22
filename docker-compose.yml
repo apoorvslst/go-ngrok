@@ -1,0 +1,92 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - tunnel-net
+
+  tunneld:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TUNNEL_CONTROL_ADDR: ":9000"
+      TUNNEL_PUBLIC_ADDR: ":8080"
+      TUNNEL_ADMIN_ADDR: ":9090"
+      TUNNEL_DOMAIN: ${TUNNEL_DOMAIN}
+      TUNNEL_POSTGRES_DSN: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      TUNNEL_ADMIN_TOKEN: ${TUNNEL_ADMIN_TOKEN}
+      TUNNEL_TLS_CERT: ${TUNNEL_TLS_CERT:-}
+      TUNNEL_TLS_KEY: ${TUNNEL_TLS_KEY:-}
+      TUNNEL_MAX_STREAMS: ${TUNNEL_MAX_STREAMS:-1000}
+      TUNNEL_RATE_LIMIT: ${TUNNEL_RATE_LIMIT:-500}
+      TUNNEL_RATE_BURST: ${TUNNEL_RATE_BURST:-1000}
+      TUNNEL_GRACE_PERIOD: ${TUNNEL_GRACE_PERIOD:-45s}
+    ports:
+      - "9000:9000"
+      - "127.0.0.1:9090:9090"
+    expose:
+      - "8080"
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      - tunnel-net
+
+  caddy:
+    build:
+      context: ./deploy/caddy
+      dockerfile: Dockerfile.caddy
+    restart: unless-stopped
+    depends_on:
+      - tunneld
+    environment:
+      TUNNEL_DOMAIN: ${TUNNEL_DOMAIN}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - tunnel-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    depends_on:
+      - tunneld
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    networks:
+      - tunnel-net
+
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:
+  prom_data:
+
+networks:
+  tunnel-net:
+    driver: bridge

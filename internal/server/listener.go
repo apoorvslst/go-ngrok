@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,15 +16,22 @@ import (
 
 // StartListener starts the control server using a backing Store for SHA-256 token
 // auth, subdomain ownership, and session logging, blocking until ctx is cancelled.
-func StartListener(ctx context.Context, addr string, st store.Store, domainRoot string, reg *registry.Registry) error {
+// When both tlsCert and tlsKey are provided, the listener is wrapped with TLS 1.2+.
+func StartListener(ctx context.Context, addr string, st store.Store, domainRoot string, reg *registry.Registry, tlsCert, tlsKey string) error {
 	lc := net.ListenConfig{}
-	listener, err := lc.Listen(ctx, "tcp", addr)
+	baseListener, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to bind control listener on %s: %w", addr, err)
 	}
+
+	listener, err := wrapControlTLS(baseListener, tlsCert, tlsKey)
+	if err != nil {
+		_ = baseListener.Close()
+		return err
+	}
 	defer listener.Close()
 
-	slog.Info("control server listening", "addr", addr)
+	slog.Info("control server listening", "addr", addr, "tls", tlsCert != "" && tlsKey != "")
 
 	var wg sync.WaitGroup
 
@@ -129,13 +137,40 @@ func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domain
 	)
 }
 
+// wrapControlTLS wraps base with a TLS 1.2+ listener when both certFile and
+// keyFile are provided. If both are empty, it logs a warning and returns base
+// unchanged for local plaintext development.
+func wrapControlTLS(base net.Listener, certFile, keyFile string) (net.Listener, error) {
+	if certFile == "" && keyFile == "" {
+		slog.Warn("control listener running WITHOUT TLS (plaintext TCP - dev only); set -tls-cert and -tls-key for production")
+		return base, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("both tls-cert and tls-key must be set together")
+	}
+
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load control TLS keypair: %w", err)
+	}
+
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	return tls.NewListener(base, tlsCfg), nil
+}
+
 /*
 Real-world picture (the laptop check-in door on :9000):
 
 Visitors use :8080; developer laptops connect outbound to :9000 so home Wi-Fi
-routers and 4G/5G firewalls don't block them. For each laptop connection:
+routers and 4G/5G firewalls don't block them. In production, setting -tls-cert
+and -tls-key wraps :9000 in TLS 1.2+ so API tokens and traffic stay encrypted
+over public Wi-Fi or 4G; Yamux works unchanged because *tls.Conn implements
+net.Conn just like *net.TCPConn. For each laptop connection:
   1. Run the auth and subdomain-ownership handshake.
-  2. Upgrade the single TCP socket into a Yamux session so hundreds of requests
+  2. Upgrade the single socket into a Yamux session so hundreds of requests
      can share that one pipe side by side.
   3. Reattach to an existing grace-period slot (if the laptop just recovered from
      a brief network drop) or register a fresh tunnel entry.

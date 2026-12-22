@@ -76,7 +76,7 @@ func main() {
 	// 6. Start Control Listener (:9000) for developer laptop connections
 	go func() {
 		slog.Info("starting control server", "addr", cfg.ControlAddr)
-		if err := server.StartListener(ctx, cfg.ControlAddr, authStore, cfg.DomainRoot, reg); err != nil {
+		if err := server.StartListener(ctx, cfg.ControlAddr, authStore, cfg.DomainRoot, reg, cfg.TLSCert, cfg.TLSKey); err != nil {
 			slog.Error("control server stopped with error", "err", err)
 		}
 	}()

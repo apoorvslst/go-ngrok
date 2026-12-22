@@ -1,0 +1,32 @@
+# ---- Stage 1: Build static Go binaries ----
+FROM golang:1.26-alpine AS builder
+
+WORKDIR /src
+
+# Download dependencies first so Docker caches this layer unless go.mod/go.sum change
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy source and compile zero-dependency static Linux binaries
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/tunneld ./cmd/server && \
+    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/tunnel-admin ./cmd/tunnel-admin
+
+# ---- Stage 2: Minimal non-root runtime image ----
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates tzdata wget && \
+    adduser -D -H -u 10001 tunnel
+
+WORKDIR /app
+COPY --from=builder /app/tunneld /app/tunneld
+COPY --from=builder /app/tunnel-admin /app/tunnel-admin
+
+USER tunnel
+
+EXPOSE 9000 8080 9090
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:9090/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/app/tunneld"]
