@@ -1,0 +1,2758 @@
+========================================
+ARCHITECTURE & LEARNING GUIDE
+Tunnel (Go-Ngrok)
+========================================
+
+Complete Day 0 to Day 15 guide for
+building an ngrok-style reverse
+tunneling system from scratch in Go.
+
+----------------------------------------
+Phone-readable plain-text edition
+Every diagram uses a strict vertical
+layout (~40 characters wide) with
+aligned box-drawing characters.
+----------------------------------------
+
+Part 1 · Days 1-5
+  TCP, framing, Yamux, registry, proxy
+Part 2 · Days 6-10
+  Grace period, inspector, shields,
+  metrics, graceful shutdown
+Part 3 · Days 11-15
+  Tracing, admin/pprof, WebSockets,
+  Postgres auth, config, TLS & Docker
+
+
+========================================
+TABLE OF CONTENTS
+========================================
+
+START HERE
+  Day 0:  Project Overview, Reverse
+          Tunnel & Go Basics (Node.js)
+
+PART 1 · Days 1-5: Foundations
+  Day 1:  TCP Foundations & Raw
+          Connection Pipes
+  Day 2:  Protocol Framing & Handshake
+          Authentication
+  Day 3:  Connection Multiplexing with
+          Yamux
+  Day 4:  In-Memory Registry &
+          Subdomain Routing
+  Day 5:  End-to-End Reverse Proxying
+          & Local Forwarder
+
+PART 2 · Days 6-10: Production Hardening
+  Day 6:  Server Grace Period & Client
+          Auto-Reconnect
+  Day 7:  Live Traffic Inspector &
+          Webhook Replay
+  Day 8:  Abuse Controls — Limiter,
+          Semaphore & Panic Recovery
+  Day 9:  Observability & Live
+          Telemetry (Prometheus/Atomic)
+  Day 10: Graceful Shutdown & Cobra CLI
+
+PART 3 · Days 11-15: Security & Deploy
+  Day 11: Request Tracing, Private
+          Admin (:9090) & Host Rewrite
+  Day 12: WebSockets, Proxy Headers,
+          Streaming & Basic Auth
+  Day 13: PostgreSQL, SHA-256 Tokens,
+          Ownership & Fatal Errors
+  Day 14: Server/Client Config, Leak
+          Fixes & Yamux Tuning
+  Day 15: TLS, Wildcard HTTPS (DNS-01)
+          & Docker Production Stack
+
+FINALE
+  Grand Master Map: End-to-End Request
+  Journey (Days 1-15)
+
+
+========================================
+DAY 0: PROJECT OVERVIEW, WHAT IS A
+REVERSE TUNNEL & GO BASICS
+========================================
+
+1. The Project Explained for Absolute
+   Beginners
+----------------------------------------
+Imagine you are building a website or
+app on your laptop. You open your
+browser and type http://localhost:3000.
+You can see your app working perfectly.
+
+Now imagine three real situations:
+
+  1. Show a client or friend:
+     If you send http://localhost:3000,
+     it opens THEIR own computer, not
+     yours!
+
+  2. Test payment webhooks (Stripe /
+     Razorpay):
+     When a customer pays, Stripe needs
+     to send an HTTP POST webhook to
+     your code. Stripe is on the public
+     internet — it cannot find your
+     laptop in your bedroom!
+
+  3. Test mobile apps / remote Pi:
+     Your phone or a Raspberry Pi on
+     4G/5G cannot receive direct calls
+     from outside networks.
+
+The Problem: The "Firewall & NAT" Wall
+  Your home Wi-Fi router gives your
+  laptop a private IP (192.168.1.15)
+  and puts up a Firewall & NAT (and
+  4G/5G carriers use CGNAT):
+    - It lets you reach OUT (Google,
+      YouTube, our cloud server).
+    - It strictly BLOCKS any incoming
+      connection from the outside world!
+
+The Solution: The Reverse Tunnel Secret
+  1. Outbound Call:
+     Your laptop runs the Tunnel Client
+     and dials OUT to our public server
+     on port :9000. Router allows it!
+  2. Keep the Pipe Open:
+     Client and server keep this pipe
+     alive 24/7 like an open phone call.
+  3. Public Gateway:
+     Server assigns a public URL like
+     https://rahul.tunnel.dev.
+  4. Traffic Forwarding:
+     When anyone visits that URL, our
+     server shoots the request DOWN the
+     open pipe into localhost:3000!
+  5. Response:
+     Your laptop replies back up the
+     pipe to the visitor.
+
+Why build it ourselves from scratch?
+  - Raw TCP sockets (net.Conn/Listener)
+  - Custom framing & handshake auth
+  - Multiplexing over 1 pipe (yamux)
+  - ReverseProxy DialContext hijack
+  - WebSocket hijacking & SSE streaming
+  - Postgres hashed auth & ownership
+  - TLS, Caddy DNS-01 & Docker deploy
+
+
+2. Diagram: Localhost Dilemma & Reverse
+   Tunnel Solution
+----------------------------------------
+┌──────────────────────────────────────┐
+│ THE PROBLEM: HOME WI-FI / NAT WALL   │
+│                                      │
+│  [ Outside Internet / Stripe ]       │
+│                 │                    │
+│                 ▼                    │
+│      [ Home Wi-Fi Router ]           │
+│          NAT / FIREWALL              │
+│            X (BLOCKED!)              │
+│                 ▼                    │
+│       [ Your Laptop: :3000 ]         │
+└──────────────────────────────────────┘
+                  │
+                  ▼ (The Tunnel Fix!)
+┌──────────────────────────────────────┐
+│ STEP 1: CLIENT CALLS OUTBOUND        │
+│ Rahul's laptop dials OUT to server:  │
+│ net.Dial("tcp", "server:9000")       │
+│ Outbound traffic is ALLOWED!         │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 2: PERSISTENT PIPE KEPT ALIVE   │
+│ Single TCP/TLS pipe stays open 24/7. │
+│ Server reserves: rahul.tunnel.dev    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 3: VISITOR HITS CLOUD GATEWAY   │
+│ Visitor / Stripe calls:              │
+│ GET https://rahul.tunnel.dev         │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 4: SERVER SHOOTS DOWN PIPE      │
+│ Server routes request down the open  │
+│ pipe straight to laptop:3000!        │
+│ Visitor receives your live web app!  │
+└──────────────────────────────────────┘
+
+
+3. Project Folder Structure (With
+   Node.js Equivalents)
+----------------------------------------
+go-ngrok/
+├── cmd/
+│   ├── server/main.go   (Server start)
+│   ├── client/main.go   (Client CLI)
+│   └── tunnel-admin/    (SSH key CLI)
+├── internal/
+│   ├── client/          (Client engine)
+│   │   ├── forwarder/   (-> :3000)
+│   │   └── telemetry/   (CLI stats)
+│   ├── server/          (Server engine)
+│   │   ├── registry/    (Phonebook)
+│   │   ├── router/      (Host parser)
+│   │   ├── proxy/       (Proxy + WS)
+│   │   ├── limiter/     (Token bucket)
+│   │   ├── middleware/  (Recover/ID/Auth)
+│   │   ├── httpserver/  (:8080 & :9090)
+│   │   └── lifecycle/   (Drain/signals)
+│   ├── store/           (Memory/Postgres)
+│   ├── protocol/        (JSON codec)
+│   ├── config/          (CLI/env/yaml)
+│   ├── inspector/       (RingBuf/replay)
+│   └── metrics/         (Prometheus)
+├── migrations/          (001_init.sql)
+├── deploy/              (Caddy/Prom)
+├── docker-compose.yml   (4 containers)
+├── go.mod               (Dependencies)
+└── go.sum               (Checksums)
+
+Node.js / Express Equivalents:
+  - cmd/server/main.go  -> server.js
+  - cmd/client/main.go  -> bin/client.js
+  - internal/           -> private libs
+      (Go compiler BLOCKS external
+       imports from internal/!)
+  - internal/server/registry/
+      -> in-memory Map of sessions
+  - internal/server/router/
+      -> vhost middleware
+  - internal/server/proxy/
+      -> custom http-proxy transport
+  - internal/store/
+      -> pg Pool repository layer
+  - internal/protocol/
+      -> packet serializer / codec
+  - internal/inspector/
+      -> request logger + replay UI
+  - go.mod -> package.json
+  - go.sum -> package-lock.json
+
+Where is node_modules?
+  Go has NO node_modules inside your
+  repo. Packages are cached once
+  globally in $GOPATH/pkg/mod and
+  shared across all your projects!
+
+
+4. Basic Program Flow: How Everything
+   Connects
+----------------------------------------
+Every runnable Go program starts at
+`package main` inside `func main()`.
+
+Three separate programs in this repo:
+  - Server:     go run cmd/server/main.go
+  - Client:     go run cmd/client/main.go
+  - Admin CLI:  go run cmd/tunnel-admin/main.go
+
+Our server opens THREE separate ports:
+  1. Port :9000 (Control Plane):
+     Developer laptops connect here,
+     auth, and open Yamux pipes.
+  2. Port :8080 (Data Plane):
+     Public web visitors & webhooks
+     (behind Caddy :443 in production).
+  3. Port :9090 (Admin Plane):
+     Private /metrics, /healthz,
+     /readyz, and /debug/pprof/.
+
+Capitalization Rule (No module.exports):
+  - Uppercase (StartListener, Registry):
+    Exported (public) — other packages
+    can import and use it.
+  - Lowercase (handleConnection, tunnels):
+    Unexported (private) — visible only
+    inside the same package.
+
+
+5. Common Go Idioms for Node.js Devs
+----------------------------------------
+  1. Goroutine (`go func()`):
+     - Node: async Promise / single
+       event-loop thread (CPU blocks).
+     - Go: lightweight ~2 KB thread
+       spread across ALL CPU cores!
+
+  2. Channel (`chan`):
+     - Node: EventEmitter / queue.
+     - Go: typed pipe between goroutines:
+       ch := make(chan string)
+       go func() { ch <- "hello" }()
+       msg := <-ch
+
+  3. `defer`:
+     - Node: try ... finally { close() }
+     - Go: runs right before function
+       returns (guaranteed cleanup!):
+       defer conn.Close()
+
+  4. Error Handling (`if err != nil`):
+     - Node: try { ... } catch (err) {}
+     - Go: returns (value, error) pair:
+       data, err := doSomething()
+       if err != nil {
+           return fmt.Errorf("fail: %w", err)
+       }
+
+  5. `context.Context` (`ctx`):
+     - Node: AbortController / Signal.
+     - Go: carries Ctrl+C and timeouts:
+       ctx, cancel := context.WithTimeout(
+           context.Background(), 5*time.Second)
+       defer cancel()
+
+  6. Structs & Methods (No Classes):
+     - Node: class Tunnel { ... }
+     - Go: data struct + receiver func:
+       type Tunnel struct { Subdomain string }
+       func (t *Tunnel) Active() bool { return true }
+
+  7. Interfaces (Implicit / Duck-Typed):
+     - Node/TS: implements Reader
+     - Go: NO `implements` keyword! Any
+       type with Read([]byte) (int, error)
+       automatically IS an io.Reader.
+
+  8. Pointers (`*T`, `&x`):
+     - Node: objects pass by reference.
+     - Go: EVERYTHING copies by default!
+       &x = memory address of x
+       *T = pointer type (avoids copying)
+
+  9. `sync.Mutex` vs `sync.RWMutex`:
+     - Node: not needed (1 JS thread).
+     - Go: concurrent map read/write
+       CRASHES the program!
+       Mutex   = 1 goroutine at a time.
+       RWMutex = many readers (RLock),
+                 1 exclusive writer (Lock).
+
+ 10. `sync/atomic`:
+     - Node: not applicable.
+     - Go: single CPU instruction (~1ns)
+       for race-free integer counters.
+
+
+========================================
+PART 1: DAYS 1 TO 5
+(SERVER & CLIENT FOUNDATIONS)
+========================================
+
+========================================
+DAY 1: TCP FOUNDATIONS & RAW CONNECTION
+PIPES (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Rahul is building a web app on his
+laptop and wants to show a friend across
+the country. His home Wi-Fi router uses
+NAT & Firewall, blocking incoming calls.
+
+On Day 1, we create a Public Meeting
+Point (our Cloud Server):
+  - Server listens on :9000 (net.Listen)
+  - Client dials OUT to :9000 (net.Dial)
+    — home router allows outbound calls!
+  - Both get a 2-way pipe (net.Conn)
+    and stream bytes via io.Copy.
+  - Ctrl+C finishes cleanup cleanly with
+    sync.WaitGroup.
+
+
+2. Diagram: The Raw TCP Pipe
+----------------------------------------
+┌──────────────────────────────────────┐
+│ STEP 1: SERVER BINDS PORT            │
+│ net.Listen("tcp", ":9000")           │
+│ Server stands by waiting for calls.  │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 2: CLIENT DIALS OUTBOUND        │
+│ net.Dial("tcp", "server:9000")       │
+│ Rahul's laptop punches OUT through   │
+│ his home router/NAT firewall.        │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 3: HANDSHAKE ACCEPTED           │
+│ listener.Accept() returns net.Conn   │
+│ Dedicated goroutine spawned:         │
+│ go handleConnection(conn)            │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 4: LIVE DATA STREAM             │
+│ io.Copy(conn, os.Stdin)              │
+│ io.Copy(os.Stdout, conn)             │
+│ Full-duplex conversation active!     │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 5: CLEAN SHUTDOWN               │
+│ Ctrl+C -> ctx.Done() -> wg.Wait()    │
+│ Workers finish; sockets are closed.  │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - net.Conn (Interface):
+    A live two-way phone call. Read()
+    receives bytes; Write() sends bytes.
+
+  - net.Listener (Interface):
+    The server's "ear" bound to :9000
+    waiting for incoming connections.
+
+  - listener.Accept():
+    Pauses the goroutine until a client
+    connects, then returns its net.Conn.
+
+  - net.Dial("tcp", addr):
+    Client-side dialer opening a TCP
+    connection to addr.
+
+  - Goroutine (go func()):
+    Lightweight Go thread (~2 KB RAM).
+    Lets us run thousands concurrently.
+
+  - io.Copy(dst, src):
+    High-speed byte conveyor belt (like
+    src.pipe(dst) in Node.js).
+
+  - sync.WaitGroup:
+    Counter for active goroutines:
+    wg.Add(1) BEFORE launch, defer
+    wg.Done() inside, wg.Wait() on exit.
+
+  - slog:
+    Go's structured key-value logger:
+    slog.Info("listening", "addr", addr)
+
+
+4. How We Implemented It
+----------------------------------------
+Server Side — internal/server/listener.go
+
+  func StartListener(ctx context.Context,
+      addr string) error {
+      lc := net.ListenConfig{}
+      listener, err := lc.Listen(ctx, "tcp", addr)
+      if err != nil {
+          return fmt.Errorf("bind %s: %w", addr, err)
+      }
+      defer listener.Close()
+
+      var wg sync.WaitGroup
+      go func() {
+          <-ctx.Done()
+          listener.Close() // unblocks Accept()
+      }()
+
+      for {
+          conn, err := listener.Accept()
+          if err != nil {
+              select {
+              case <-ctx.Done():
+                  wg.Wait()
+                  return nil
+              default:
+                  continue
+              }
+          }
+          wg.Add(1)
+          go func(c net.Conn) {
+              defer wg.Done()
+              handleConnection(c)
+          }(conn)
+      }
+  }
+
+Client Side — internal/client/connector.go
+
+  func Connect(addr string) (net.Conn, error) {
+      conn, err := net.Dial("tcp", addr)
+      if err != nil {
+          return nil, fmt.Errorf("dial: %w", err)
+      }
+      return conn, nil
+  }
+
+  func HandleEcho(conn net.Conn) {
+      // Goroutine 1: Keyboard -> Server
+      go func() {
+          _, _ = io.Copy(conn, os.Stdin)
+      }()
+      // Main thread: Server -> Screen
+      _, _ = io.Copy(os.Stdout, conn)
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go
+  └─> server.StartListener() (:9000)
+      └─> listener.Accept()
+          └─> go handleConnection()
+
+Client Side:
+  cmd/client/main.go
+  └─> client.Connect("localhost:9000")
+      └─> client.HandleEcho()
+
+
+========================================
+DAY 2: PROTOCOL FRAMING & HANDSHAKE
+AUTHENTICATION (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+TCP is a continuous stream of bytes, NOT
+separate packets. If Rahul writes two
+JSON messages quickly:
+  1. {"token": "secret"}
+  2. {"subdomain": "rahul"}
+TCP may glue them into ONE chunk:
+  {"token":"secret"}{"subdomain":"rahul"}
+A normal JSON parser crashes!
+
+On Day 2, we add:
+  - Framing: Every message ends with `\n`
+    so the reader knows where it stops.
+  - Handshake: Client must send a valid
+    HelloMessage passport in 5 seconds.
+  - Anti-Slowloris: Silent callers get
+    dropped by the 5s ReadDeadline.
+
+
+2. Diagram: The Authenticated Handshake
+----------------------------------------
+┌──────────────────────────────────────┐
+│ STEP 1: CLIENT SENDS PASSPORT        │
+│ HelloMessage encoded as JSON:        │
+│ {                                    │
+│   "type": "HELLO",                   │
+│   "token": "dev-secret-token",       │
+│   "desired_subdomain": "rahul"       │
+│ }\n  <-- Delimiter separates frames  │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 2: SERVER CHECKS DEADLINE       │
+│ conn.SetReadDeadline(now + 5s)       │
+│  • Client sends nothing? -> DROP!    │
+│  • Token valid?          -> PASS!    │
+│  • Subdomain valid?      -> PASS!    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 3: SERVER CONFIRMS AUTH         │
+│ AuthResponseMessage sent back:       │
+│ {                                    │
+│   "type": "AUTH_OK",                 │
+│   "success": true,                   │
+│   "assigned_url": "https://rahul..." │
+│ }\n                                  │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 4: TIMEOUT CLEARED              │
+│ conn.SetReadDeadline(time.Time{})    │
+│ Timeout reset to unlimited for live  │
+│ continuous tunnel streaming!         │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Framing:
+    Marking where one message ends and
+    the next begins (we use `\n`).
+
+  - Struct Tags (`json:"token,omitempty"`):
+    Maps capitalized Go fields to JSON
+    snake_case keys. `omitempty` skips
+    empty fields for backwards compat.
+
+  - json.NewEncoder(w).Encode(msg):
+    Writes JSON directly to an io.Writer
+    and appends `\n` automatically.
+
+  - Go Generics ([T any]):
+    Like TypeScript `<T>`. One function
+    ReadMessage[T] parses any struct!
+
+  - conn.SetReadDeadline(t):
+    Socket-level timer. Aborts reads if
+    nothing arrives before time `t`.
+
+  - Slowloris Attack:
+    Opening thousands of connections and
+    sending nothing (or 1 byte/min) to
+    exhaust server sockets.
+
+  - errors.Is(err, io.EOF):
+    Detects clean remote disconnect.
+
+  - runtime.GOOS:
+    Built-in constant: "windows",
+    "linux", or "darwin".
+
+
+4. How We Implemented It
+----------------------------------------
+Codec — internal/protocol/codec.go
+
+  func WriteMessage(w io.Writer, msg any) error {
+      if w == nil {
+          return errors.New("nil writer")
+      }
+      return json.NewEncoder(w).Encode(msg)
+  }
+
+  func ReadMessage[T any](r io.Reader) (*T, error) {
+      if r == nil {
+          return nil, errors.New("nil reader")
+      }
+      var target T
+      var buf []byte
+      singleByte := make([]byte, 1)
+
+      // Read 1 byte at a time so we never
+      // steal bytes from Yamux right after!
+      for {
+          n, err := r.Read(singleByte)
+          if n > 0 {
+              buf = append(buf, singleByte[0])
+              if singleByte[0] == '\n' {
+                  break
+              }
+          }
+          if err != nil {
+              if errors.Is(err, io.EOF) &&
+                  len(buf) > 0 {
+                  break
+              }
+              return nil, err
+          }
+      }
+      if err := json.Unmarshal(buf, &target); err != nil {
+          return nil, err
+      }
+      return &target, nil
+  }
+
+Server Handshake — internal/server/handshake.go
+
+  _ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+  defer func() {
+      _ = conn.SetReadDeadline(time.Time{})
+  }()
+
+  hello, err := protocol.ReadMessage[protocol.HelloMessage](conn)
+  // Validates hello.Type == MsgHello,
+  // token, subdomain rules (3-30 chars,
+  // lowercase/digits/single hyphen),
+  // and blocks reserved names ("admin",
+  // "api", "metrics", "healthz", etc.)!
+
+Client Handshake — internal/client/handshake.go
+
+  hello := protocol.HelloMessage{
+      Type:             protocol.MsgHello,
+      Token:            token,
+      DesiredSubdomain: subdomain,
+      ClientVersion:    "1.0.0",
+      OSPlatform:       runtime.GOOS,
+  }
+  _ = protocol.WriteMessage(conn, hello)
+  resp, err := protocol.ReadMessage[protocol.AuthResponseMessage](conn)
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Wire Protocol:
+  internal/protocol/
+  ├── messages.go  (Hello, AuthResponse)
+  └── codec.go     (WriteMessage, ReadMessage[T])
+
+Flow:
+  Client: PerformClientHandshake()
+    │ Sends HelloMessage (JSON + '\n')
+    ▼
+  Server: PerformHandshake()
+    │ Checks deadline, token, subdomain
+    ▼
+  Client receives AuthResponseMessage!
+
+
+========================================
+DAY 3: CONNECTION MULTIPLEXING WITH
+YAMUX (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Rahul has ONLY ONE TCP connection open
+to :9000. Now 50 visitors load his site
+at once! Opening 50 inbound connections
+is blocked by his router, and sending
+one-by-one lets a 50 MB video stall a
+1 KB API call.
+
+On Day 3, we add Yamux:
+  - One TCP pipe  = One train track.
+  - Virtual streams = Many train cars
+    traveling independently on that track!
+  - Server calls session.OpenStream().
+  - Laptop calls session.AcceptStream().
+  - The 1 KB API slips right past the
+    50 MB video!
+
+
+2. Diagram: One Track, Many Virtual
+   Streams
+----------------------------------------
+┌──────────────────────────────────────┐
+│ VISITORS ARRIVE AT SERVER (:8080)    │
+│  Visitor 1: GET /index.html          │
+│  Visitor 2: POST /api/checkout       │
+│  Visitor 3: GET /avatar.png          │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ YAMUX SERVER CREATES VIRTUAL STREAMS │
+│ All 3 share ONE physical TCP pipe:   │
+│                                      │
+│ =====[ ONE PHYSICAL TCP WIRE ]====== │
+│  ├── [Stream ID: 1] -> Visitor 1     │
+│  ├── [Stream ID: 3] -> Visitor 2     │
+│  └── [Stream ID: 5] -> Visitor 3     │
+│ ==================================== │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ YAMUX CLIENT (RAHUL'S LAPTOP)        │
+│ session.AcceptStream() loop          │
+│ receives each stream separately:     │
+│                                      │
+│  go handleStream(Stream 1)           │
+│  go handleStream(Stream 2)           │
+│  go handleStream(Stream 3)           │
+│ (All run concurrently in parallel!)  │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Multiplexing (Muxing):
+    Sharing one physical connection
+    across many independent logical
+    channels.
+
+  - Yamux (github.com/hashicorp/yamux):
+    HashiCorp's Go stream multiplexer
+    (used in Nomad and Consul).
+
+  - yamux.Session:
+    Controller managing streams, flow
+    control windows, and keepalives.
+
+  - yamux.Stream:
+    A virtual pipe that implements Go's
+    `net.Conn` interface implicitly!
+
+  - Head-of-Line (HoL) Blocking:
+    A slow request at the front stalling
+    every fast request stuck behind it.
+
+  - Keepalive Heartbeat (15s):
+    Background PING/PONG frames!
+    • Slow 60s AI/SQL request? Laptop is
+      alive -> replies PONG -> STAYS UP!
+    • Laptop lid shut / Wi-Fi yanked?
+      No PONG -> session marked DEAD and
+      closed so RAM is never leaked!
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/server/session.go
+
+  func NewYamuxServerSession(conn net.Conn) (*yamux.Session, error) {
+      cfg := yamux.DefaultConfig()
+      cfg.EnableKeepAlive = true
+      cfg.KeepAliveInterval = 15 * time.Second
+      cfg.ConnectionWriteTimeout = 10 * time.Second
+      // Day 14 widens these for 1,000+ streams:
+      cfg.AcceptBacklog = 1024
+      cfg.MaxStreamWindowSize = 512 * 1024
+      return yamux.Server(conn, cfg)
+  }
+
+Client — internal/client/session.go &
+         internal/client/stream_worker.go
+
+  func NewYamuxClientSession(conn net.Conn) (*yamux.Session, error) {
+      cfg := yamux.DefaultConfig()
+      cfg.EnableKeepAlive = true
+      cfg.KeepAliveInterval = 15 * time.Second
+      cfg.ConnectionWriteTimeout = 10 * time.Second
+      cfg.AcceptBacklog = 1024
+      cfg.MaxStreamWindowSize = 512 * 1024
+      return yamux.Client(conn, cfg)
+  }
+
+  func ListenForServerStreams(session *yamux.Session,
+      localTargetAddr string) {
+      for {
+          stream, err := session.AcceptStream()
+          if err != nil {
+              return // tunnel closed
+          }
+          go forwarder.ForwardToLocal(stream, localTargetAddr)
+      }
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  internal/server/listener.go
+  └─> session.go: NewYamuxServerSession()
+      └─> session.OpenStream() (per req)
+
+Client Side:
+  internal/client/
+  ├── session.go: NewYamuxClientSession()
+  └── stream_worker.go: ListenForServerStreams()
+      └─> session.AcceptStream()
+
+
+========================================
+DAY 4: IN-MEMORY REGISTRY & SUBDOMAIN
+ROUTING (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Suppose 100 developers connect at once:
+  - rahul.tunnel.dev  -> Rahul's laptop
+  - alice.tunnel.dev  -> Alice's laptop
+  - gaurav.tunnel.dev -> Gaurav's laptop
+
+When a browser calls
+`http://rahul.tunnel.dev:8080/products`,
+how does the server know which laptop
+receives it?
+
+On Day 4, we build:
+  1. Subdomain Router: strips port &
+     root domain from HTTP `Host` header
+     -> returns `"rahul"`.
+  2. In-Memory Registry: thread-safe
+     phonebook (`map[string]*Tunnel`)
+     guarded by `sync.RWMutex`.
+  3. Two-Listener Server:
+     :9000 for laptops, :8080 for web.
+
+
+2. Diagram: Subdomain Inspection &
+   Routing
+----------------------------------------
+┌──────────────────────────────────────┐
+│ STEP 1: PUBLIC REQUEST ARRIVES       │
+│ Browser calls:                       │
+│ GET http://rahul.tunnel.dev:8080/api │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 2: ROUTER PARSES HOST HEADER    │
+│ router.ExtractSubdomain(Host)        │
+│ Input:  "rahul.tunnel.dev:8080"      │
+│ Output: "rahul"                      │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 3: REGISTRY LOOKUP              │
+│ reg.Get("rahul") via sync.RWMutex    │
+│                                      │
+│ Subdomain found & ACTIVE?            │
+│  • NO  -> 404 Tunnel Not Found       │
+│  • YES -> Retrieve *yamux.Session    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ STEP 4: FORWARD TO DEVELOPER         │
+│ Request routed straight into         │
+│ Rahul's active Yamux session!        │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - HTTP Host Header:
+    Mandatory HTTP/1.1+ header naming
+    the domain requested by the browser.
+
+  - Virtual Host (vhost) Routing:
+    Serving many websites from 1 IP by
+    checking the Host header.
+
+  - sync.RWMutex (Read-Write Mutex):
+    Many readers (RLock) run in parallel;
+    writers (Lock) get exclusive access!
+    (Required — concurrent map write in
+     Go crashes the entire process!)
+
+  - Comma-ok Idiom:
+    Checks if a map key really exists:
+    `tunnel, ok := r.tunnels["rahul"]`
+
+  - net.SplitHostPort:
+    Splits `"domain.com:8080"` safely
+    into host + port (handles IPv6!).
+
+  - Constructor Pattern (NewRegistry):
+    Factory returning an initialized
+    pointer with `make(map[...])` so you
+    never write to a nil map.
+
+  - Pointer Receiver ((r *Registry)):
+    Always use `*` on structs holding a
+    Mutex so Go never copies the lock!
+
+
+4. How We Implemented It
+----------------------------------------
+Registry — internal/server/registry/registry.go
+
+  type Registry struct {
+      mu       sync.RWMutex
+      tunnels  map[string]*Tunnel
+      onExpire func(subdomain string)
+  }
+
+  func NewRegistry() *Registry {
+      return &Registry{
+          tunnels: make(map[string]*Tunnel),
+      }
+  }
+
+  func (r *Registry) Get(sub string) (*Tunnel, bool) {
+      r.mu.RLock()
+      defer r.mu.RUnlock()
+      t, ok := r.tunnels[sub]
+      if !ok || t.State != StateActive {
+          return nil, false
+      }
+      return t, true
+  }
+
+Router — internal/server/router/router.go
+
+  func ExtractSubdomain(hostHeader,
+      rootDomain string) (string, error) {
+      host, _, err := net.SplitHostPort(hostHeader)
+      if err != nil {
+          host = hostHeader // no port is fine
+      }
+      host = strings.ToLower(host)
+      suffix := "." + strings.ToLower(rootDomain)
+      if !strings.HasSuffix(host, suffix) {
+          return "", fmt.Errorf("invalid host")
+      }
+      return strings.TrimSuffix(host, suffix), nil
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go
+  ├─> registry.NewRegistry()
+  ├─> httpserver.NewPublicServer() (:8080)
+  │   ├─> router.ExtractSubdomain()
+  │   └─> registry.Get()
+  └─> server.StartListener() (:9000)
+      └─> registry.Register()
+
+Client Side:
+  client.PerformClientHandshake()
+  └─> requests DesiredSubdomain ("rahul")
+
+
+========================================
+DAY 5: END-TO-END REVERSE PROXYING &
+LOCAL FORWARDER (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+This is the milestone day where the full
+loop works end-to-end!
+  - Rahul runs an app on localhost:3000.
+  - A visitor in New York opens
+    http://rahul.tunnel.dev:8080/users.
+  - Standard Go httputil.ReverseProxy
+    wants to dial TCP directly — impossible
+    behind home Wi-Fi!
+  - Core Trick: we hijack
+    `http.Transport.DialContext` so it
+    calls `tunnel.Session.OpenStream()`!
+  - Rahul's Local Forwarder dials
+    localhost:3000 and bridges bytes
+    both ways via `io.Copy`.
+
+
+2. Diagram: End-to-End Reverse Proxy
+   Loop
+----------------------------------------
+┌──────────────────────────────────────┐
+│ 1. VISITOR BROWSER                   │
+│ GET /users                           │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 2. SERVER: httputil.ReverseProxy     │
+│ Hijacked DialContext opens a Yamux   │
+│ virtual stream to Rahul's laptop     │
+└──────────────────┬───────────────────┘
+                   │ (Yamux Stream)
+                   ▼
+┌──────────────────────────────────────┐
+│ 3. CLIENT: stream_worker.go          │
+│ session.AcceptStream() gets stream   │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 4. FORWARDER: forwarder.go           │
+│ net.Dial("tcp", "localhost:3000")    │
+│ Connects to Rahul's actual web app   │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 5. BIDIRECTIONAL io.Copy PIPE        │
+│  • Stream -> Local App (Request)     │
+│  • Local App -> Stream (Response)    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 6. VISITOR GETS 200 OK + JSON DATA!  │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Reverse Proxy:
+    Server sitting in front of backends
+    that forwards requests and relays
+    responses back to visitors.
+
+  - httputil.ReverseProxy:
+    Go's built-in reverse proxy engine
+    (headers, bodies, chunked streaming).
+
+  - http.Transport.DialContext:
+    Low-level callback that opens backend
+    connections. Overriding it lets us
+    use Yamux instead of raw TCP!
+
+  - Bidirectional Piping:
+    Two parallel io.Copy goroutines
+    (uplink + downlink) linking two
+    sockets together.
+
+  - 502 Bad Gateway:
+    Returned when Rahul forgot to start
+    his local app on localhost:3000!
+
+  - Buffered errChan (cap 2):
+    `make(chan error, 2)` lets BOTH
+    io.Copy goroutines send their exit
+    error without blocking/leaking!
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/server/proxy/proxy.go
+
+  proxy := &httputil.ReverseProxy{
+      Director: func(req *http.Request) {
+          req.URL.Scheme = "http"
+          req.URL.Host = r.Host
+          req.Host = r.Host
+      },
+      Transport: &http.Transport{
+          DialContext: func(ctx context.Context,
+              network, addr string) (net.Conn, error) {
+              return tunnel.Session.OpenStream()
+          },
+      },
+  }
+  proxy.ServeHTTP(w, r)
+
+Client — internal/client/forwarder/forwarder.go
+
+  func ForwardToLocal(stream net.Conn,
+      localAddr string) {
+      defer stream.Close()
+      localConn, err := net.Dial("tcp", localAddr)
+      if err != nil {
+          raw502 := "HTTP/1.1 502 Bad Gateway\r\n" +
+              "Content-Type: text/plain\r\n\r\n" +
+              "Local app offline.\n"
+          _, _ = stream.Write([]byte(raw502))
+          return
+      }
+      defer localConn.Close()
+
+      errChan := make(chan error, 2)
+      go func() {
+          _, e := io.Copy(localConn, stream)
+          errChan <- e
+      }()
+      go func() {
+          _, e := io.Copy(stream, localConn)
+          errChan <- e
+      }()
+      <-errChan
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Visitor Browser (GET /users)
+  │
+  ▼
+Server :8080 -> proxy.TunnelProxy
+  │ (DialContext -> OpenStream)
+  ▼
+======[ Yamux Pipe on :9000 ]======
+  │
+  ▼
+Client: ListenForServerStreams()
+  │
+  ▼
+forwarder.ForwardToLocal()
+  │ (net.Dial localhost:3000)
+  ▼
+Rahul's Web App (localhost:3000)
+
+
+========================================
+PART 2: DAYS 6 TO 10
+(PRODUCTION HARDENING)
+========================================
+
+========================================
+DAY 6: SERVER GRACE PERIOD & CLIENT
+AUTO-RECONNECT (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Rahul is demoing his app live on Zoom.
+His Wi-Fi blinks for 3 seconds!
+
+Without Grace Period:
+  - Server deletes "rahul" immediately.
+  - A stranger snatches "rahul"!
+  - Rahul reconnects and gets rejected.
+
+With Grace Period (Cafe Table Pattern):
+  - Server moves "rahul" to
+    `StateGracePeriod` for 45 seconds
+    and clears the dead socket.
+  - Stranger trying "rahul" is REJECTED.
+  - Rahul returns with matching token ->
+    `Reattach()` restores `StateActive`!
+  - Visitors during the blip get 503
+    ("reconnecting, retry in a moment").
+
+
+2. Diagram: Grace Period State Machine
+----------------------------------------
+┌──────────────────────────────────────┐
+│ RAHUL'S WI-FI BLIPS (TCP CLOSED)     │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ SERVER PUTS TUNNEL IN GRACE PERIOD   │
+│  • State = StateGracePeriod          │
+│  • GraceExpiry = Now() + 45s         │
+│  • Session = nil (dead socket freed) │
+└──────────────────┬───────────────────┘
+                   │
+         ┌─────────┴─────────┐
+         │                   │
+         ▼ (Case A)          ▼ (Case B)
+┌─────────────────┐ ┌──────────────────┐
+│ STRANGER TRIES  │ │ RAHUL RECONNECTS │
+│ TO CLAIM SUBDOM │ │ WITH VALID TOKEN │
+│                 │ │                  │
+│ Token Mismatch! │ │ Token Matches!   │
+│ REJECTED!       │ │ Reattach() OK!   │
+│ Subdomain safe! │ │ State = ACTIVE   │
+└─────────────────┘ └──────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - State Machine:
+    Strict transitions between finite
+    states (StateActive / StateGracePeriod).
+
+  - Subdomain Hijacking:
+    An attacker stealing a dropped
+    subdomain to intercept webhooks.
+
+  - time.NewTicker:
+    Fires every interval (5s) so
+    StartCleaner sweeps expired tunnels.
+    Always pair with `defer ticker.Stop()`.
+
+  - Exponential Backoff + Full Jitter:
+    Client retries at 1s, 2s, 4s, 8s...
+    (capped at MaxDelay) multiplied by
+    `rand.Float64()` so 1,000 clients do
+    not slam the server at once!
+    (Prevents Thundering Herd Problem.)
+
+  - select (with ctx.Done()):
+    Like Promise.race() on channels.
+    Ctrl+C wakes up the wait INSTANTLY
+    instead of freezing on time.Sleep!
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/server/registry/registry.go
+
+  func (r *Registry) MarkGracePeriod(sub string,
+      graceDuration time.Duration) {
+      r.mu.Lock()
+      defer r.mu.Unlock()
+      if t, ok := r.tunnels[sub]; ok {
+          t.State = StateGracePeriod
+          t.GraceExpiry = time.Now().Add(graceDuration)
+          t.Session = nil
+      }
+  }
+
+  func (r *Registry) Reattach(sub, token string,
+      newSession *yamux.Session, addr string) error {
+      r.mu.Lock()
+      defer r.mu.Unlock()
+      t, ok := r.tunnels[sub]
+      if !ok || t.State != StateGracePeriod {
+          return errors.New("not in grace period")
+      }
+      if time.Now().After(t.GraceExpiry) {
+          delete(r.tunnels, sub)
+          return errors.New("grace period expired")
+      }
+      if t.Token != token {
+          return errors.New("unauthorized token")
+      }
+      t.State = StateActive
+      t.Session = newSession
+      t.ClientAddr = addr
+      t.GraceExpiry = time.Time{}
+      return nil
+  }
+
+Client — internal/client/reconnect.go
+
+  attempt := 0
+  for {
+      attempt++
+      if err := op(); err == nil { return nil }
+      if errors.Is(err, ErrPermanent) { return err }
+      if ctx.Err() != nil { return ctx.Err() }
+
+      calc := float64(cfg.BaseDelay) *
+          math.Pow(2, float64(attempt-1))
+      if calc > float64(cfg.MaxDelay) {
+          calc = float64(cfg.MaxDelay)
+      }
+      jitter := time.Duration(rand.Float64() * calc)
+
+      select {
+      case <-ctx.Done():
+          return ctx.Err()
+      case <-time.After(jitter):
+      }
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  internal/server/registry/registry.go
+  ├── MarkGracePeriod(sub, 45s)
+  ├── Reattach(sub, token, session)
+  └── StartCleaner(ctx, 5s ticker)
+
+Client Side:
+  cmd/client/cli/http.go
+  └─> client.RetryWithBackoff()
+      ├─> Exponential Backoff + Jitter
+      └─> Instant Ctrl+C via ctx.Done()
+
+
+========================================
+DAY 7: LIVE TRAFFIC INSPECTOR & WEBHOOK
+REPLAY (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Stripe fires POST /webhook to Rahul's
+localhost:3000. His handler has a typo
+and crashes with 500. He fixes the bug.
+Should he swipe his credit card again
+just to retest? NO!
+
+On Day 7, we build `http://localhost:4040`:
+  - Captures method, path, headers, and
+    up to 1 MB of the request body.
+  - Stores the last 100 requests inside a
+    fixed-capacity Ring Buffer (flat RAM!).
+  - 1-click **Replay** re-fires the exact
+    POST directly into localhost:3000!
+
+
+2. Diagram: Capture, Ring Buffer &
+   Replay
+----------------------------------------
+┌──────────────────────────────────────┐
+│ INCOMING STRIPE PAYMENT WEBHOOK      │
+│ POST /webhook (Customer Paid Rs.500) │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ TEE-READER CAPTURE PIPELINE          │
+│ LimitReader(1MB) + TeeReader clones  │
+│ body; MultiReader restores req.Body! │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ RING BUFFER (Fixed Capacity: 100)    │
+│ [Req 1] [Req 2] ... [Req 100]        │
+│ Request #101 overwrites Slot 0!      │
+│ Memory stays flat forever (~2 MB)!   │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼ (Click "Replay")
+┌──────────────────────────────────────┐
+│ REPLAY ENGINE                        │
+│ Rebuilds identical HTTP POST request │
+│ Adds: X-GoNgrok-Replayed: true       │
+│ Fires straight into localhost:3000!  │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Ring Buffer (Circular Queue):
+    Fixed-size slice where cursor wraps:
+    `cursor = (cursor + 1) % capacity`
+    O(1) writes, zero memory leaks!
+
+  - Single-Read Body Trap:
+    In Go, `req.Body` is a one-way pipe
+    (io.ReadCloser). Read it once and it
+    is EMPTY for localhost:3000 unless
+    you rebuild it with MultiReader!
+
+  - io.TeeReader(r, w):
+    Plumbing T-joint: copies bytes to `w`
+    at the same time they are read from r.
+
+  - io.LimitReader(r, 1MB):
+    Caps capture at 1 MB so a 500 MB
+    upload never triggers an OOM crash!
+
+  - io.MultiReader + io.NopCloser:
+    Stitches captured bytes back in front
+    of unread req.Body and adds a dummy
+    Close() to satisfy io.ReadCloser.
+
+
+4. How We Implemented It
+----------------------------------------
+RingBuffer — internal/inspector/storage.go
+
+  type RingBuffer struct {
+      mu       sync.RWMutex
+      capacity int
+      items    []*RequestRecord
+      cursor   int
+      isFull   bool
+  }
+
+  func (rb *RingBuffer) Add(rec *RequestRecord) {
+      rb.mu.Lock()
+      defer rb.mu.Unlock()
+      rb.items[rb.cursor] = rec
+      rb.cursor = (rb.cursor + 1) % rb.capacity
+      if rb.cursor == 0 {
+          rb.isFull = true
+      }
+  }
+
+Capture — internal/inspector/capture.go
+
+  var captureBuf bytes.Buffer
+  limited := io.LimitReader(req.Body, maxCaptureBytes)
+  tee := io.TeeReader(limited, &captureBuf)
+  bodyBytes, err := io.ReadAll(tee)
+  if int64(len(bodyBytes)) >= maxCaptureBytes {
+      record.IsTruncated = true
+  }
+  req.Body = io.NopCloser(
+      io.MultiReader(bytes.NewReader(bodyBytes), req.Body))
+
+Replay — internal/inspector/replay.go
+
+  bodyReader := bytes.NewReader([]byte(record.RequestBody))
+  req, _ := http.NewRequest(record.Method, targetURL, bodyReader)
+  for k, v := range record.Headers {
+      if strings.ToLower(k) != "host" {
+          req.Header.Set(k, v)
+      }
+  }
+  req.Header.Set("X-GoNgrok-Replayed", "true")
+  resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  proxy.TunnelProxy streams raw bytes
+  over Yamux (zero buffering on server).
+
+Client Side (Developer's Laptop):
+  cmd/client/cli/http.go
+  ├─> inspector.NewRingBuffer(100)
+  ├─> forwarder.SetInspectorStorage()
+  ├─> inspector.NewServer(":4040")
+  │   ├─> GET  /api/requests
+  │   └─> POST /api/replay
+  └─> forwarder.ForwardToLocal()
+      ├─> inspector.CaptureRequest()
+      └─> req.Write(localConn)
+
+
+========================================
+DAY 8: ABUSE CONTROLS — RATE LIMITER,
+SEMAPHORE & PANIC RECOVERY
+========================================
+
+1. Real-World Example
+----------------------------------------
+Our server hosts 500 developers at once.
+Three failure modes can happen:
+  1. Flooder: Botnet blasts 5,000 req/s
+     at rahul.tunnel.dev.
+  2. Heavy Endpoint: 200 slow 5s requests
+     hit Rahul's laptop and freeze it.
+  3. Nil Pointer Panic: One bad header
+     panics — in Go an uncaught panic
+     can crash the ENTIRE server and kick
+     all 500 developers off!
+
+On Day 8, we add three shields:
+  - Token Bucket Rate Limiter (429)
+  - Stream Semaphore (503)
+  - Recoverer Panic Safety Net (500)
+
+
+2. Diagram: Abuse Shields Pipeline
+----------------------------------------
+┌──────────────────────────────────────┐
+│ VISITOR REQUEST ARRIVES AT :8080     │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 1. RECOVERER MIDDLEWARE              │
+│ Sets up deferred recover() safety    │
+│ net! Catches panics -> logs stack    │
+│ -> returns 500 (server stays UP!)    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 2. TOKEN BUCKET RATE LIMITER         │
+│ Smooth refill (elapsed * rate).      │
+│ Empty bucket?                        │
+│  • YES -> 429 Too Many Requests!     │
+│  • NO  -> Take 1 token, continue!    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 3. STREAM SEMAPHORE (chan struct{})  │
+│ Non-blocking TryAcquire():           │
+│  • FULL -> 503 Service Unavailable!  │
+│  • FREE -> Claim 0-byte slot & proxy!│
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Token Bucket vs Fixed Window:
+    Fixed window allows 50 at 0.99s + 50
+    at 1.01s (= 100 in 20ms!). Token
+    Bucket refills smoothly over time
+    up to burst capacity.
+
+  - Double-Checked Locking:
+    Fast RLock() to read existing bucket;
+    exclusive Lock() only if missing,
+    then re-check before inserting.
+
+  - Zero-Byte Channel (chan struct{}):
+    `struct{}` takes 0 bytes in Go! A
+    buffered channel acts as an instant
+    counting semaphore.
+
+  - Non-blocking select:
+    `default:` prevents waiting — full
+    tunnel returns 503 immediately!
+
+  - defer recover():
+    ONLY works inside a defer function
+    in the SAME goroutine that panicked.
+
+  - runtime/debug.Stack():
+    Returns exact file & line stack
+    trace where the panic occurred.
+
+
+4. How We Implemented It
+----------------------------------------
+Rate Limiter — internal/server/limiter/rate_limiter.go
+
+  func (b *Bucket) Allow() bool {
+      b.mu.Lock()
+      defer b.mu.Unlock()
+      now := time.Now()
+      elapsed := now.Sub(b.lastRefillTime).Seconds()
+      b.lastRefillTime = now
+
+      b.tokens += elapsed * b.refillRateSec
+      if b.tokens > b.capacity {
+          b.tokens = b.capacity
+      }
+      if b.tokens >= 1.0 {
+          b.tokens -= 1.0
+          return true
+      }
+      return false // -> HTTP 429
+  }
+
+Semaphore — internal/server/proxy/semaphore.go
+
+  type StreamSemaphore struct {
+      tokens chan struct{}
+      max    int
+  }
+
+  func (s *StreamSemaphore) TryAcquire() bool {
+      select {
+      case s.tokens <- struct{}{}:
+          return true
+      default:
+          return false // -> HTTP 503
+      }
+  }
+
+  func (s *StreamSemaphore) Release() {
+      select {
+      case <-s.tokens:
+      default: // safe against double release
+      }
+  }
+
+Recoverer — internal/server/middleware/recovery.go
+
+  func Recoverer(next http.Handler) http.Handler {
+      return http.HandlerFunc(func(w http.ResponseWriter,
+          r *http.Request) {
+          defer func() {
+              if rvr := recover(); rvr != nil {
+                  slog.Error("panic recovered",
+                      "error", rvr,
+                      "stack", string(debug.Stack()))
+                  http.Error(w, "500 Internal Server Error",
+                      http.StatusInternalServerError)
+              }
+          }()
+          next.ServeHTTP(w, r)
+      })
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go
+  └─> httpserver.NewPublicServerWithConfig()
+      ├─> middleware.Recoverer (safety net)
+      └─> proxy.TunnelProxy
+          ├─> limiter.AllowKey() (429)
+          └─> sem.TryAcquire()   (503)
+
+Client Side:
+  forwarder.ForwardToLocal()
+  ├─> net.Dial failure -> raw HTTP 502
+  └─> buffered errChan(2) (no leak)
+
+
+========================================
+DAY 9: PRODUCTION OBSERVABILITY & LIVE
+TELEMETRY (SERVER & CLIENT)
+========================================
+
+1. Real-World Example
+----------------------------------------
+Logs tell you about ONE request. They
+cannot answer:
+  - "How many tunnels are online now?"
+  - "What is our p99 request latency?"
+  - "How much bandwidth did Rahul use?"
+
+The Go ResponseWriter Trap:
+  Standard `http.ResponseWriter` writes
+  status codes and bytes onto the wire
+  and FORGETS them! So we wrap it in a
+  carbon-copy `ResponseWriterWrapper`
+  that records both and feeds Prometheus.
+  On the client, we track live stats
+  using lock-free `sync/atomic` counters!
+
+
+2. Diagram: Metrics Interceptor Pipeline
+----------------------------------------
+┌──────────────────────────────────────┐
+│ 1. VISITOR REQUEST STARTS            │
+│ startTime := time.Now()              │
+│ rw := NewResponseWriterWrapper(w)    │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 2. HANDLER EXECUTION                 │
+│  • rw.WriteHeader(200) -> Saves 200  │
+│  • rw.Write(json)      -> Adds bytes │
+│  (Still streams live to the visitor) │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 3. REQUEST FINISHES (DEFER BLOCK)    │
+│ InstrumentHandler():                 │
+│  • RequestsTotal counter += 1        │
+│  • RequestDuration histogram         │
+│  • BytesTransferred ("in"/"out")     │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Prometheus:
+    Monitoring tool that scrapes numeric
+    metrics from `/metrics` every 10s.
+
+  - Gauge (goes UP and DOWN):
+    `tunnel_active_tunnels`,
+    `tunnel_active_streams`
+
+  - Counter (ONLY goes UP):
+    `tunnel_requests_total`,
+    `tunnel_bytes_transferred_total`
+
+  - Histogram (percentile buckets):
+    `tunnel_request_duration_seconds`
+    (5ms..5s buckets for p50/p95/p99).
+
+  - Struct Embedding (Composition):
+    Putting `http.ResponseWriter` with
+    no field name inside our struct lets
+    un-overridden methods (Header())
+    forward automatically!
+
+  - sync/atomic:
+    Hardware CPU atomic ops (~1ns) for
+    race-free counters without mutexes.
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/metrics/metrics.go
+
+  type ResponseWriterWrapper struct {
+      http.ResponseWriter
+      StatusCode   int
+      BytesWritten int64
+  }
+
+  func (rw *ResponseWriterWrapper) WriteHeader(code int) {
+      rw.StatusCode = code
+      rw.ResponseWriter.WriteHeader(code)
+  }
+
+  func (rw *ResponseWriterWrapper) Write(b []byte) (int, error) {
+      n, err := rw.ResponseWriter.Write(b)
+      rw.BytesWritten += int64(n)
+      return n, err
+  }
+  // (Day 12 adds Hijack() and Flush()!)
+
+Client — internal/client/telemetry/dashboard.go
+
+  type ClientStats struct {
+      TotalRequests int64
+      ActiveStreams int64
+      TotalBytesIn  int64
+      TotalBytesOut int64
+      LastLatencyMs int64
+  }
+
+  func (td *TerminalDashboard) RecordRequest(
+      latencyMs, bytesIn, bytesOut int64) {
+      atomic.AddInt64(&td.Stats.TotalRequests, 1)
+      atomic.AddInt64(&td.Stats.TotalBytesIn, bytesIn)
+      atomic.AddInt64(&td.Stats.TotalBytesOut, bytesOut)
+      atomic.StoreInt64(&td.Stats.LastLatencyMs, latencyMs)
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Observability:
+  internal/metrics/metrics.go
+  ├─> ResponseWriterWrapper
+  ├─> InstrumentHandler()
+  └─> GET /metrics (:9090 admin port)
+
+Client Observability:
+  internal/client/telemetry/dashboard.go
+  ├─> ClientStats (sync/atomic)
+  ├─> RenderBanner()
+  └─> StartLiveLoop() (Day 14)
+
+
+========================================
+DAY 10: GRACEFUL SHUTDOWN, OS SIGNALS
+& COBRA CLI
+========================================
+
+1. Real-World Example
+----------------------------------------
+A customer's card was just charged, and
+our server is sending the receipt when
+an admin presses Ctrl+C (or Docker sends
+SIGTERM).
+
+Without Graceful Shutdown:
+  Process dies instantly ->
+  ERR_CONNECTION_RESET mid-checkout!
+
+With Day 10 Lifecycle Drain:
+  - Intercepts SIGINT / SIGTERM.
+  - Stops accepting NEW connections.
+  - Waits up to 5s for active checkouts
+    to finish cleanly!
+  - Double Ctrl+C safety valve forces
+    immediate `os.Exit(1)` in emergency.
+
+
+2. Diagram: Graceful Shutdown Protocol
+----------------------------------------
+┌──────────────────────────────────────┐
+│ ADMIN PRESSES Ctrl+C (SIGINT/SIGTERM)│
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 1. WaitForSignal() TRAPS SIGNAL      │
+│ OS signal received in Go channel.    │
+│ Process does NOT terminate yet!      │
+└──────────────────┬───────────────────┘
+                   │
+         ┌─────────┴─────────┐
+         │                   │
+         ▼ (Case A)          ▼ (Case B)
+┌─────────────────┐ ┌──────────────────┐
+│ 2nd Ctrl+C!     │ │ NORMAL TEARDOWN  │
+│ Emergency quit: │ │ cancel() + 5s    │
+│ os.Exit(1)      │ │ ShutdownHTTP()   │
+└─────────────────┘ └────────┬─────────┘
+                             │
+                             ▼
+┌──────────────────────────────────────┐
+│ 2. DRAIN IN-FLIGHT REQUESTS          │
+│ Ongoing checkout finishes cleanly!   │
+│ Process exits with code 0!           │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - OS Signals:
+    • SIGINT  (Ctrl+C)  — catchable
+    • SIGTERM (Docker)  — catchable
+    • SIGKILL (kill -9) — uncatchable!
+
+  - signal.Notify(ch, ...):
+    Routes OS signals into a buffered
+    channel (`cap 1`) instead of killing
+    the process right away.
+
+  - srv.Shutdown(ctx):
+    Stops new accepts, closes idle
+    sockets, waits for active requests
+    until ctx times out.
+
+  - Cobra (github.com/spf13/cobra):
+    Go's commander.js — powers commands
+    like `tunnel http 3000 --subdomain x`
+    and `tunnel config add-authtoken`.
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/server/lifecycle/shutdown.go
+
+  func WaitForSignal() {
+      sigChan := make(chan os.Signal, 1)
+      signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+      sig := <-sigChan
+      slog.Info("shutdown signal trapped", "sig", sig.String())
+      go func() {
+          secondSig := <-sigChan
+          slog.Warn("emergency force quit", "sig", secondSig.String())
+          os.Exit(1)
+      }()
+  }
+
+  func ShutdownHTTP(srv *http.Server,
+      timeout time.Duration) error {
+      ctx, cancel := context.WithTimeout(
+          context.Background(), timeout)
+      defer cancel()
+      return srv.Shutdown(ctx)
+  }
+
+Client — cmd/client/cli/http.go & root.go
+
+  ctx, stop := signal.NotifyContext(
+      context.Background(), os.Interrupt)
+  defer stop()
+  defer inspectorServer.Close()
+  // Validates port 1..65535, runs
+  // RetryWithBackoff(ctx, ...)
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Teardown (cmd/server/main.go):
+  ├─> lifecycle.WaitForSignal()
+  ├─> cancel() (stops :9000 & cleaner)
+  ├─> lifecycle.ShutdownHTTP(publicSrv, 5s)
+  └─> lifecycle.ShutdownHTTP(adminSrv, 2s)
+
+Client Teardown (cmd/client/cli/http.go):
+  ├─> signal.NotifyContext(os.Interrupt)
+  ├─> RetryWithBackoff() wakes instantly
+  ├─> session.Close() (server grace 45s)
+  └─> inspectorServer.Close() (:4040)
+
+
+========================================
+PART 3: DAYS 11 TO 15
+(SECURITY, PERSISTENCE & DEPLOYMENT)
+========================================
+
+========================================
+DAY 11: REQUEST TRACING, PRIVATE ADMIN
+(:9090) & VITE HOST HEADER REWRITE
+========================================
+
+1. Real-World Example
+----------------------------------------
+Three everyday bugs we solve on Day 11:
+  1. Mixed logs: 1,000 concurrent calls
+     need an `X-Request-Id` tag so you
+     can trace ONE failed request!
+  2. Public dining room vs back office:
+     `/metrics` and `/debug/pprof/` must
+     live on private `:9090`, NEVER
+     public `:8080`!
+  3. Vite 403 error: Vite on :5173 sees
+     `Host: demo.tunnel.dev:8080` and
+     rejects it with `403 Invalid Host
+     Header` (DNS Rebinding check)!
+
+
+2. Diagram: Tracing, Admin & Host Fix
+----------------------------------------
+┌──────────────────────────────────────┐
+│ PUBLIC :8080                         │
+│ Recoverer -> RequestID (X-Request-Id)│
+│ -> Proxy (ReadHeaderTimeout: 10s,    │
+│    MaxHeaderBytes: 1 MiB)            │
+└──────────────────┬───────────────────┘
+                   │ (On Laptop)
+                   ▼
+┌──────────────────────────────────────┐
+│ CLIENT --host-header localhost:5173  │
+│  • Saves X-Forwarded-Host: demo...   │
+│  • Sets req.Host AND Header["Host"]  │
+│  • Passes bufio.Reader (not stream!) │
+│  • Vite replies 200 OK (no 403!)     │
+└──────────────────────────────────────┘
+
+┌──────────────────────────────────────┐
+│ PRIVATE :9090 (Isolated ServeMux!)   │
+│  • GET /metrics       (Prometheus)   │
+│  • GET /healthz       (Docker alive) │
+│  • GET /readyz        (Registry OK)  │
+│  • GET /debug/pprof/  (Bearer token) │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Private Context Key (`struct{}`):
+    `type ctxKeyRequestID struct{}`
+    Zero-byte key that no external
+    package can accidentally collide with!
+
+  - DefaultServeMux pprof Leak:
+    Importing `net/http/pprof` silently
+    registers routes on the global mux!
+    Using `http.NewServeMux()` isolates
+    :9090 completely from :8080.
+
+  - /debug/pprof/:
+    Go's built-in READ-ONLY X-ray tool
+    for CPU, heap RAM, and goroutines
+    (does NOT auto-kill anything — YOU
+     inspect it with curl / go tool pprof).
+
+  - subtle.ConstantTimeCompare:
+    Compares secret tokens in identical
+    CPU time even on wrong first byte
+    (blocks timing side-channel attacks).
+
+  - crypto/rand Pet-Names:
+    `GenerateRandomSubdomain()` creates
+    "clever-falcon-42" using OS entropy
+    (unpredictable, unlike math/rand).
+
+  - Go Trap: req.Host vs Header["Host"]:
+    `req.Write()` IGNORES the header map
+    and writes ONLY `req.Host`! Set both!
+
+  - Go Trap: bufio.Reader Ahead-Read:
+    `http.ReadRequest(reader)` buffers
+    ahead — pass `reader` (NOT raw
+    `stream`) to io.Copy afterward so
+    early WS frames are never lost!
+
+
+4. How We Implemented It
+----------------------------------------
+RequestID — internal/server/middleware/request_id.go
+
+  type ctxKeyRequestID struct{}
+
+  id := r.Header.Get("X-Request-Id")
+  if id == "" {
+      b := make([]byte, 6)
+      _, _ = rand.Read(b)
+      id = hex.EncodeToString(b)
+  }
+  ctx := context.WithValue(r.Context(), ctxKeyRequestID{}, id)
+  w.Header().Set("X-Request-Id", id)
+  r.Header.Set("X-Request-Id", id)
+  next.ServeHTTP(w, r.WithContext(ctx))
+
+Admin — internal/server/httpserver/admin.go
+
+  mux := http.NewServeMux()
+  mux.Handle("/metrics", promhttp.Handler())
+  mux.HandleFunc("/healthz", ...)
+  mux.HandleFunc("/readyz", ...)
+  mux.Handle("/debug/pprof/",
+      requireBearerToken(adminToken, pprofMux))
+
+Host Rewrite — internal/client/forwarder/rewrite.go
+
+  originalHost := req.Host
+  req.Host = hostOverride
+  req.Header.Set("Host", hostOverride)
+  if originalHost != "" &&
+      req.Header.Get("X-Forwarded-Host") == "" {
+      req.Header.Set("X-Forwarded-Host", originalHost)
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go
+  ├─> :8080 Recoverer(RequestID(tp))
+  ├─> :9090 httpserver.NewAdminServer()
+  └─> protocol.GenerateRandomSubdomain()
+
+Client Side:
+  stream_worker.go
+  └─> forwarder.ForwardWithHostRewrite()
+      ├─> RewriteRequestHost()
+      └─> rawBidirectionalCopy(..., reader)
+
+
+========================================
+DAY 12: WEBSOCKETS, PROXY HEADERS,
+STREAMING & VISITOR BASIC AUTH
+========================================
+
+1. Real-World Example
+----------------------------------------
+Four production features arrive today:
+  1. WebSockets (Vite HMR, live chat,
+     drone GPS): HTTP is postcards; a
+     WebSocket is an open phone call!
+  2. Proxy Headers (X-Forwarded-*): so
+     your laptop's app knows the REAL
+     visitor IP and HTTPS scheme instead
+     of thinking everyone is 127.0.0.1
+     over plain http!
+  3. Instant Streaming + Timeouts: hung
+     local apps abort cleanly at 30s,
+     and AI/SSE streams flush live!
+  4. Visitor Basic Auth: optional login
+     popup locking private demos (leave
+     OFF for Stripe/Razorpay webhooks!).
+
+
+2. Diagram: HTTP vs WebSocket Branch
+----------------------------------------
+┌──────────────────────────────────────┐
+│ VISITOR REQUEST ON :8080             │
+│ BasicAuth gate runs FIRST (401 if    │
+│ password set & missing/wrong!)       │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ Stamp X-Forwarded-* headers:         │
+│  • X-Forwarded-For   (visitor IP)    │
+│  • X-Real-IP         (visitor IP)    │
+│  • X-Forwarded-Proto (https/http)    │
+│  • X-Forwarded-Host  (public domain) │
+└──────────────────┬───────────────────┘
+                   │
+         ┌─────────┴─────────┐
+         │                   │
+         ▼ (WS Upgrade)      ▼ (Normal HTTP)
+┌─────────────────┐ ┌──────────────────┐
+│ hijacker.Hijack │ │ ReverseProxy     │
+│ r.Write(stream) │ │ FlushInterval:-1 │
+│ Flush brw bytes │ │ Timeout: 30s     │
+│ 2x io.Copy pipe │ │ NoKeepAlives:on  │
+└────────┬────────┘ └────────┬─────────┘
+         └─────────┬─────────┘
+                   ▼
+┌──────────────────────────────────────┐
+│ sync.Once releaseFn()                │
+│ Frees semaphore slot & decrements    │
+│ ActiveStreams gauge EXACTLY ONCE!    │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - ResponseWriterWrapper.Hijack/Flush:
+    Embedding http.ResponseWriter does
+    NOT expose Hijack() or Flush() — we
+    forward both explicitly so WS & SSE
+    work through our metrics wrapper!
+
+  - http.Hijacker:
+    Lets our server take over the raw
+    TCP socket after 101 Switching
+    Protocols. (After Hijack, http.Server
+    cancels r.Context() on return, so our
+    goroutine owns closing & releaseFn!)
+
+  - sync.Once:
+    Guarantees cleanup (`releaseFn`) runs
+    exactly once even when two branches
+    share it.
+
+  - ResponseHeaderTimeout: 30s:
+    Aborts hung local apps (502) instead
+    of leaking server goroutines forever.
+
+  - DisableKeepAlives: true:
+    Opens a fresh cheap Yamux stream per
+    request; stops ReverseProxy reusing
+    closed/half-closed virtual streams.
+
+  - FlushInterval: -1:
+    Calls Flush() after every write so
+    SSE and AI token streams appear live!
+
+  - Basic Auth (401 + WWW-Authenticate):
+    Triggers native browser username /
+    password dialog. Checked with
+    `subtle.ConstantTimeCompare`.
+
+
+4. How We Implemented It
+----------------------------------------
+Wrapper — internal/metrics/metrics.go
+
+  func (rw *ResponseWriterWrapper) Hijack() (
+      net.Conn, *bufio.ReadWriter, error) {
+      h, ok := rw.ResponseWriter.(http.Hijacker)
+      if !ok {
+          return nil, nil, errors.New("no hijacker")
+      }
+      rw.StatusCode = http.StatusSwitchingProtocols
+      return h.Hijack()
+  }
+
+  func (rw *ResponseWriterWrapper) Flush() {
+      if f, ok := rw.ResponseWriter.(http.Flusher); ok {
+          f.Flush()
+      }
+  }
+
+WebSocket — internal/server/proxy/websocket.go
+
+  stream, err := session.OpenStream()
+  clientConn, brw, err := hijacker.Hijack()
+  go func() {
+      defer clientConn.Close()
+      defer stream.Close()
+      defer releaseFn()
+      _ = r.Write(stream)
+      // Flush bytes already read into brw!
+      if brw != nil && brw.Reader.Buffered() > 0 {
+          buf := make([]byte, brw.Reader.Buffered())
+          if n, e := brw.Read(buf); e == nil && n > 0 {
+              _, _ = stream.Write(buf[:n])
+          }
+      }
+      // Two io.Copy goroutines + errChan(2)
+  }()
+
+Basic Auth — internal/server/middleware/basicauth.go
+
+  user, pass, ok := r.BasicAuth()
+  provided := user + ":" + pass
+  if !ok || subtle.ConstantTimeCompare(
+      []byte(provided), []byte(expectedCreds)) != 1 {
+      w.Header().Set("WWW-Authenticate",
+          `Basic realm="Restricted Tunnel Access"`)
+      http.Error(w, "401 Unauthorized", 401)
+      return false
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  internal/server/proxy/
+  ├── proxy.go      (headers, timeouts,
+  │                  sync.Once, Flush -1)
+  └── websocket.go  (Hijack + raw pipe)
+  internal/server/middleware/basicauth.go
+  internal/metrics/metrics.go (Hijack/Flush)
+
+Client Side:
+  internal/config/client_config.go
+  └─> Flag > Env > File > Default cascade
+
+
+========================================
+DAY 13: POSTGRESQL, SHA-256 TOKENS,
+OWNERSHIP & FATAL ERRORS
+========================================
+
+1. Real-World Example
+----------------------------------------
+Until Day 12, everyone shared ONE dev
+token, and closing your laptop let
+someone else claim "rahul" two days
+later!
+
+On Day 13, we add real accounts:
+  1. Admin creates a key: `tun_live_...`
+     Raw key is shown ONCE to Rahul;
+     ONLY its SHA-256 hash is stored!
+  2. When Rahul connects, server hashes
+     his token and checks Postgres.
+  3. "rahul" is locked permanently to
+     Rahul's `user_id` across restarts!
+  4. Leaked laptop? Admin revokes the
+     key immediately with `revoked_at`!
+
+
+2. Diagram: Hashed Auth & Ownership Flow
+----------------------------------------
+┌──────────────────────────────────────┐
+│ 1. ADMIN SETUP (tunnel-admin CLI)    │
+│ Generates: "tun_live_9f8a..."        │
+│  • Given to Rahul (saved on laptop)  │
+│  • SHA256(...) -> saved in Postgres  │
+│    (Raw token is NEVER stored!)      │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 2. HANDSHAKE (:9000)                 │
+│ Laptop sends HELLO { token, "rahul" }│
+│  • Hash token -> ValidateToken()     │
+│    Bad/Revoked? -> AUTH_ERR Fatal!   │
+│  • ClaimSubdomain("rahul", UserID)   │
+│    Owned by User 2? -> Fatal!        │
+│    Free or User 1?  -> Allowed!      │
+│  • StartSession() -> Tunnel ACTIVE!  │
+└──────────────────┬───────────────────┘
+                   │
+                   ▼
+┌──────────────────────────────────────┐
+│ 3. DISCONNECT                        │
+│ Store.EndSession(id, bytesIn, out)   │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Repository Interface (store.Store):
+    Go interface with 6 methods. Prod
+    uses PostgresStore; tests & local
+    dev use MemoryStore — zero changes
+    to handshake.go or listener.go!
+
+  - pgxpool.Pool:
+    Postgres connection pool shared
+    safely across thousands of goroutines.
+
+  - SHA-256 (HashToken):
+    One-way cryptographic fingerprint.
+    Even a full DB leak never exposes
+    raw API keys!
+
+  - Atomic ClaimSubdomain:
+    `INSERT ... ON CONFLICT (name) DO
+    NOTHING` lets Postgres's PRIMARY KEY
+    pick ONE winner cleanly when two
+    users race for "demo" at once!
+
+  - Soft Revocation (`revoked_at`):
+    Blocks the key instantly while
+    keeping tunnel_sessions audit logs.
+
+  - Fatal vs Transient (ErrPermanent):
+    Wrong token / taken subdomain sets
+    `Fatal: true` so client aborts
+    immediately instead of looping
+    forever in RetryWithBackoff!
+
+
+4. How We Implemented It
+----------------------------------------
+Schema — migrations/001_init.sql
+  1. users           (id, email UNIQUE, created_at)
+  2. tokens          (id, user_id FK, token_hash UNIQUE,
+                      created_at, revoked_at)
+  3. subdomains      (name PRIMARY KEY, user_id FK,
+                      reserved_at)
+  4. tunnel_sessions (id, token_id FK, subdomain,
+                      connected_at, disconnected_at,
+                      bytes_in, bytes_out)
+
+Store — internal/store/postgres.go
+
+  // Atomic ownership claim (no race!)
+  _, err := p.pool.Exec(ctx, `
+      INSERT INTO subdomains (name, user_id)
+      VALUES ($1, $2)
+      ON CONFLICT (name) DO NOTHING
+  `, subdomain, userID)
+  var ownerID int64
+  err = p.pool.QueryRow(ctx,
+      `SELECT user_id FROM subdomains WHERE name = $1`,
+      subdomain).Scan(&ownerID)
+  if ownerID != userID {
+      return ErrSubdomainTaken
+  }
+
+Admin CLI — cmd/tunnel-admin/main.go
+  tunnel-admin create-user  --email rahul@... --dsn "$DSN"
+  tunnel-admin revoke-token --id 7            --dsn "$DSN"
+
+Client Abort — internal/client/handshake.go & reconnect.go
+  if !resp.Success {
+      err := fmt.Errorf("rejected: %s", resp.ErrorMessage)
+      if resp.Fatal {
+          return nil, NewPermanentError(err)
+      }
+      return nil, err
+  }
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go (Postgres or Memory)
+  ├─> server/handshake.go (PerformHandshakeWithStore)
+  ├─> server/listener.go  (StartSession/EndSession)
+  └─> cmd/tunnel-admin/   (Standalone SSH CLI)
+
+Client Side:
+  internal/client/
+  ├── handshake.go (Fatal -> ErrPermanent)
+  └── reconnect.go (aborts on ErrPermanent)
+
+
+========================================
+DAY 14: CONFIG, MEMORY LEAK FIXES,
+YAMUX TUNING & ~/.tunnel.yaml
+========================================
+
+1. Real-World Example
+----------------------------------------
+Hardcoded constants are like a car AC
+welded at 22°C! And imagine a hotel
+that never throws away old keycards
+after guests check out — after 100,000
+subdomains, RAM runs out (OOM)!
+
+On Day 14:
+  - Server config becomes CLI/env knobs
+    with masked secrets on startup.
+  - Expired tunnels evict their old
+    rate-limiter buckets & semaphores.
+  - Watcher goroutine leak fixed with
+    `reqDone` channel.
+  - Yamux widened for 1,000+ streams.
+  - Client saves token in ~/.tunnel.yaml
+    with owner-only `0600` permissions!
+
+
+2. Diagram: Config Priority & Eviction
+----------------------------------------
+┌──────────────────────────────────────┐
+│ CONFIG PRECEDENCE PYRAMID            │
+│  1. CLI Flag    (-domain / --token)  │
+│  2. Env Var     (TUNNEL_DOMAIN)      │
+│  3. Config File (~/.tunnel.yaml)     │
+│  4. Default     ("tunnel.dev")       │
+└──────────────────────────────────────┘
+
+┌──────────────────────────────────────┐
+│ MEMORY EVICTION HOOK (Every 5s)      │
+│ StartCleaner locks Registry          │
+│  -> deletes expired tunnels          │
+│  -> UNLOCKS Registry FIRST!          │
+│     (Prevents AB-BA lock deadlock!)  │
+│  -> calls onExpire(sub)              │
+│  -> TunnelProxy.EvictTunnel(sub)     │
+│     frees bucket + semaphore RAM!    │
+└──────────────────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - MaskSecret & MaskDSN:
+    `dev-admin-token` -> `dev-***ken`
+    `postgres://u:pass@db/t` ->
+    `postgres://u:***@db/t` (via
+    `net/url.Parse`, safe for logs!).
+
+  - SetOnExpire Callback:
+    Hooks Registry -> TunnelProxy eviction
+    without creating a circular import!
+
+  - reqDone Channel Broadcast:
+    `defer close(reqDone)` wakes the
+    cancel-watcher goroutine immediately
+    on normal return (zero leak!).
+
+  - Yamux Tuning:
+    AcceptBacklog: 256 -> 1024
+    MaxStreamWindowSize: 256 KB -> 512 KB
+
+  - 0600 File Permissions:
+    `~/.tunnel.yaml` is owner read/write
+    only (just like ~/.ssh/id_rsa).
+
+  - strings.SplitN(line, ":", 2):
+    Splits ONLY on first colon so
+    `server: localhost:9000` stays intact!
+
+
+4. How We Implemented It
+----------------------------------------
+Server — internal/config/server_config.go
+  cfg := config.LoadServerConfig()
+  cfg.PrintBanner() // masks secrets!
+
+Leak Fix — internal/server/proxy/proxy.go
+  reqDone := make(chan struct{})
+  defer close(reqDone)
+  go func() {
+      select {
+      case <-ctx.Done():
+          _ = stream.Close()
+      case <-reqDone:
+      }
+  }()
+
+Eviction — internal/server/registry/registry.go
+  r.mu.Lock()
+  // collect expired []string & delete
+  cb := r.onExpire
+  r.mu.Unlock() // UNLOCK BEFORE callback!
+  if cb != nil {
+      for _, sub := range expired {
+          cb(sub)
+      }
+  }
+
+Client — internal/config/file_config.go &
+         cmd/client/cli/config.go
+  tunnel config add-authtoken tun_live_...
+  tunnel config show  # masked output!
+  // Uses cmd.OutOrStdout() for clean tests
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Server Side:
+  cmd/server/main.go
+  ├─> config.LoadServerConfig() + Banner
+  ├─> server/limiter.EvictKey()
+  ├─> server/registry.SetOnExpire()
+  └─> server/proxy.EvictTunnel()
+
+Client Side:
+  cmd/client/cli/config.go
+  ├─> internal/config/file_config.go
+  ├─> internal/config/client_config.go
+  └─> telemetry/dashboard.go (StartLiveLoop)
+
+
+========================================
+DAY 15: TLS, WILDCARD HTTPS (DNS-01) &
+DOCKER PRODUCTION STACK
+========================================
+
+1. Real-World Example
+----------------------------------------
+In production, plain HTTP and raw TCP
+on :9000 are unsafe — anyone on cafe
+Wi-Fi or 4G could sniff tokens & data!
+
+Two paths need encryption:
+  1. Web Visitors (`*.tunnel.dev` :443):
+     Normal Let's Encrypt HTTP-01 checks
+     only ONE domain. So Caddy uses
+     **DNS-01** via Cloudflare's API to
+     prove domain ownership with a temp
+     `_acme-challenge.tunnel.dev` TXT
+     record and gets ONE auto-renewing
+     wildcard cert (`*.tunnel.dev`)!
+  2. Developer Laptops (:9000):
+     Laptops bypass Caddy (raw TCP/Yamux,
+     not HTTP). So Go itself wraps :9000
+     with TLS 1.2+!
+
+
+2. Diagram: Production 4-Service Stack
+----------------------------------------
+┌──────────────────────────────────────┐
+│ PUBLIC INTERNET                      │
+│  • :80 / :443  (Browser HTTPS)       │
+│  • :9000       (Laptop TLS Yamux)    │
+└─────────┬─────────────────┬──────────┘
+          │                 │
+          ▼ (:443)          ▼ (:9000)
+┌──────────────────┐ ┌─────────────────┐
+│ 1. CADDY         │ │ 2. TUNNELD (Go) │
+│ DNS-01 Wildcard  │ │ :9000 (ports)   │
+│ flush_interval:-1│ │ :8080 (expose!) │
+│ caddy_data:/data │ │ :9090 (127.0.0.1│
+└─────────┬────────┘ └────────┬────────┘
+          │ (private :8080)   │
+          └─────────►▲        │
+                     │        ▼
+            ┌──────────────────────────┐
+            │ 3. POSTGRES:16-alpine    │
+            │ pg_data + 001_init.sql   │
+            │ healthcheck: pg_isready  │
+            └──────────────────────────┘
+            ┌──────────────────────────┐
+            │ 4. PROMETHEUS            │
+            │ scrapes tunneld:9090/10s │
+            │ bound to 127.0.0.1:9091  │
+            └──────────────────────────┘
+
+
+3. Beginner-Friendly Technical Terms
+----------------------------------------
+  - Wildcard A Record:
+    `*.tunnel.dev -> VPS_IP` routes every
+    random subdomain to your server.
+
+  - DNS-01 vs HTTP-01:
+    HTTP-01 proves 1 domain via HTTP
+    file. DNS-01 proves `*.tunnel.dev`
+    via temporary Cloudflare TXT record.
+
+  - tls.LoadX509KeyPair + NewListener:
+    Wraps :9000 in TLS 1.2+. Yamux needs
+    ZERO changes because `*tls.Conn`
+    implements `net.Conn`!
+
+  - Multi-Stage Docker Build:
+    Stage 1 compiles static binaries;
+    Stage 2 (`alpine:3.21`) drops the Go
+    compiler -> tiny ~20 MB image!
+
+  - CGO_ENABLED=0 & -ldflags="-s -w":
+    Zero C dependencies + stripped debug
+    symbols = portable, compact binary.
+
+  - Non-Root User (`tunnel`):
+    Limits blast radius if compromised.
+
+  - xcaddy:
+    Builds Caddy with the Cloudflare DNS
+    plugin (`caddy-dns/cloudflare`).
+
+  - ports vs expose:
+    `ports` opens to the internet (:9000);
+    `expose` stays internal-only (:8080)
+    forcing visitors through Caddy HTTPS!
+
+  - caddy_data:/data volume:
+    Persists SSL certs across restarts
+    (avoids Let's Encrypt rate limits!).
+
+
+4. How We Implemented It
+----------------------------------------
+Server TLS — internal/server/listener.go
+
+  func wrapControlTLS(base net.Listener,
+      certFile, keyFile string) (net.Listener, error) {
+      if certFile == "" && keyFile == "" {
+          slog.Warn("control listener running WITHOUT TLS")
+          return base, nil
+      }
+      if certFile == "" || keyFile == "" {
+          return nil, fmt.Errorf("both tls-cert and tls-key required")
+      }
+      cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+      if err != nil {
+          return nil, err
+      }
+      return tls.NewListener(base, &tls.Config{
+          Certificates: []tls.Certificate{cert},
+          MinVersion:   tls.VersionTLS12,
+      }), nil
+  }
+
+Client TLS — internal/client/connector.go
+
+  dialer := &net.Dialer{Timeout: 10 * time.Second}
+  if !useTLS {
+      return dialer.Dial("tcp", addr)
+  }
+  return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
+      MinVersion:         tls.VersionTLS12,
+      InsecureSkipVerify: insecureSkipVerify,
+  })
+
+Dockerfile.server (Multi-Stage)
+  FROM golang:1.26-alpine AS builder
+  COPY go.mod go.sum ./
+  RUN go mod download
+  COPY . .
+  RUN CGO_ENABLED=0 GOOS=linux go build \
+      -ldflags="-s -w" -o /app/tunneld ./cmd/server && \
+      CGO_ENABLED=0 GOOS=linux go build \
+      -ldflags="-s -w" -o /app/tunnel-admin ./cmd/tunnel-admin
+
+  FROM alpine:3.21
+  RUN apk add --no-cache ca-certificates tzdata wget && \
+      adduser -D -H -u 10001 tunnel
+  COPY --from=builder /app/tunneld /app/tunneld
+  COPY --from=builder /app/tunnel-admin /app/tunnel-admin
+  USER tunnel
+  HEALTHCHECK CMD wget -qO- http://127.0.0.1:9090/healthz >/dev/null || exit 1
+  ENTRYPOINT ["/app/tunneld"]
+
+
+5. Where It Sits in Architecture
+----------------------------------------
+Deployment Stack:
+  docker-compose.yml (tunnel-net bridge)
+  ├── postgres    (pg_data + 001_init.sql)
+  ├── tunneld     (Dockerfile.server, TLS)
+  ├── caddy       (Dockerfile.caddy + DNS-01)
+  └── prometheus  (deploy/prometheus.yml)
+  .env.example    (secrets template)
+  internal/server/listener_test.go (TLS)
+  internal/client/connector_test.go (TLS)
+
+
+========================================
+GRAND MASTER MAP: END-TO-END REQUEST
+JOURNEY (DAYS 1 TO 15)
+========================================
+
+Here is how all 15 days work together
+when a visitor opens your tunnel URL:
+
+  [ Public Visitor Browser ]
+    │ GET /checkout
+    │ https://rahul.tunnel.dev
+    ▼
+  [ Day 15: Cloudflare DNS + Caddy :443 ]
+    │ Wildcard DNS-01 cert decrypts HTTPS
+    │ Adds X-Forwarded-Proto: https
+    │ flush_interval -1 -> tunneld:8080
+    ▼
+  [ Day 10: Graceful Lifecycle Manager ]
+    │ Drains active calls on SIGINT/TERM
+    ▼
+  [ Day 8: Recoverer Middleware ]
+    │ Catches panics -> 500 (stays alive)
+    ▼
+  [ Day 11: RequestID Middleware ]
+    │ Attaches X-Request-Id trace tag
+    ▼
+  [ Days 9+12: ResponseWriterWrapper ]
+    │ Status/bytes + Hijack() + Flush()
+    ▼
+  [ Day 4: Subdomain Router ]
+    │ Extracts subdomain: "rahul"
+    ▼
+  [ Day 8: Token Bucket Rate Limiter ]
+    │ Caps floods -> 429 if empty
+    ▼
+  [ Days 4+6: Registry + Grace Period ]
+    │ Finds ACTIVE Yamux session (or 503)
+    ▼
+  [ Day 12: Basic Auth Gate ]
+    │ Optional 401 browser login prompt
+    ▼
+  [ Days 8+12: Semaphore + sync.Once ]
+    │ MaxStreams cap (503) + gauge +/-
+    ▼
+  [ Days 5+12+14: WS Hijack / Proxy ]
+    │ X-Forwarded-*, FlushInterval: -1,
+    │ Timeout 30s, reqDone leak guard,
+    │ DialContext -> OpenStream()
+    ▼
+  ══════════════════════════════════════
+  ONE ENCRYPTED PIPE: Port :9000
+    Day 1:    Outbound past NAT/CGNAT
+    Day 15:   TLS 1.2+ encryption
+    Day 2:    '\n' JSON, 5s deadline
+    Day 13:   SHA-256 + Postgres owner
+    Days 3+14: Yamux (15s ping, 1024 q)
+  ══════════════════════════════════════
+    ▼
+  [ Day 3: Yamux Client on Laptop ]
+    │ Accepts stream, spawns goroutine
+    ▼
+  [ Day 11: Optional Host Rewrite ]
+    │ req.Host + Header for Vite 403 fix
+    ▼
+  [ Day 7: Inspector Ring Buffer :4040 ]
+    │ TeeReader (1MB) + Replay engine
+    ▼
+  [ Day 5: Local Forwarder ]
+    │ net.Dial("localhost:3000") or 502
+    │ 2x io.Copy + buffered errChan(2)
+    ▼
+  [ Rahul's Local App :3000 ]
+    │ Returns 200 OK response
+    ▼
+  Streams straight back to the visitor!
+
+  (Sidecar — Private 127.0.0.1:9090)
+  Day 11: /healthz, /readyz, /debug/pprof/
+  Day 15: Prometheus scrapes /metrics/10s
+  Day 14: StartCleaner -> EvictTunnel!
+
+----------------------------------------
+Small Follow-Ups Left on `main` (5ed9c7d)
+----------------------------------------
+  • Wire dashboard.RecordRequest /
+    IncActiveStreams / DecActiveStreams
+    in forwarder so live CLI stats tick.
+  • Decide if --subdomain default in
+    cmd/client/cli/root.go should be ""
+    (random names) instead of "gaurav".
+  • Run `go test -race ./...` in Linux /
+    Docker (Windows MinGW lacks 64-bit).
+  • Add DEPLOYMENT.md & root README.md,
+    then deploy via docker compose!
+
+  Created for Go-Ngrok (main @ 5ed9c7d).
+========================================

@@ -96,6 +96,16 @@ var httpCmd = &cobra.Command{
 			}
 			defer session.Close()
 
+			// Close the Yamux session and TCP socket as soon as Ctrl+C cancels ctx,
+			// otherwise AcceptStream() blocks forever and the client never exits.
+			sessionCtx, sessionCancel := context.WithCancel(ctx)
+			defer sessionCancel()
+			go func() {
+				<-sessionCtx.Done()
+				_ = session.Close()
+				_ = conn.Close()
+			}()
+
 			slog.Info("Yamux client session ready. Forwarding traffic to local app...")
 			client.ListenForServerStreamsWithHost(session, localTarget, cfg.HostHeader)
 
