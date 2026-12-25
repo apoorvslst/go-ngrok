@@ -90,8 +90,8 @@ func PerformHandshake(conn net.Conn, validToken string, domainRoot string) (*pro
 	}
 
 	// Step 7: Build the assigned public tunnel URL for this client.
-	// Example: "rahul-app" + "tunnel.dev" -> "https://rahul-app.tunnel.dev"
-	assignedURL := fmt.Sprintf("https://%s.%s", hello.DesiredSubdomain, domainRoot)
+	// Example: "rahul-app" + "tunnel.dev" -> "http://rahul-app.tunnel.dev"
+	assignedURL := fmt.Sprintf("http://%s.%s", hello.DesiredSubdomain, domainRoot)
 
 	// Step 8: Build the success response payload.
 	// - Type: MsgAuthOK tells client "Authentication and reservation succeeded!"
@@ -99,10 +99,11 @@ func PerformHandshake(conn net.Conn, validToken string, domainRoot string) (*pro
 	// - AssignedURL: tells client what public URL was assigned
 	// - ServerTime: current Unix timestamp for clock synchronization & latency telemetry
 	resp := protocol.AuthResponseMessage{
-		Type:        protocol.MsgAuthOK,
-		Success:     true,
-		AssignedURL: assignedURL,
-		ServerTime:  time.Now().Unix(),
+		Type:              protocol.MsgAuthOK,
+		Success:           true,
+		AssignedURL:       assignedURL,
+		AssignedSubdomain: hello.DesiredSubdomain,
+		ServerTime:        time.Now().Unix(),
 	}
 
 	// Step 9: Send the success response JSON frame over the TCP connection to the client.

@@ -104,10 +104,10 @@ func (td *TerminalDashboard) RenderBanner() {
 
 	fmt.Printf("\n===\n")
 	fmt.Printf("  Status:              %s\n", td.GetStatus())
-	fmt.Printf("  Go-Ngrok Tunnel:     https://%s.tunnel.dev\n", td.Subdomain)
+	fmt.Printf("  Public URL:          %s\n", td.ServerURL)
+	fmt.Printf("  Subdomain:           %s\n", td.Subdomain)
 	fmt.Printf("  Forwarding to:       %s\n", td.TargetURL)
 	fmt.Printf("  Inspector Web:       http://localhost:4040\n")
-	fmt.Printf("  Server Gateway:      %s\n", td.ServerURL)
 	fmt.Printf("===\n")
 	fmt.Printf("  Live Telemetry:\n")
 	fmt.Printf("  Total Requests:      %d\n", atomic.LoadInt64(&td.Stats.TotalRequests))

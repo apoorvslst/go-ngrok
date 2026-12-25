@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,32 +14,32 @@ import (
 	"github.com/apoorvslst/go-ngrok/internal/server/registry"
 )
 
-const (
-	AuthToken   = "dev-secret-token"
-	DomainRoot  = "tunnel.dev"
-	ControlAddr = ":9000"
-	PublicAddr  = ":8080"
-)
-
-//Server ke main.go mein hardcoded token aur domain root pass
+//Server ke main.go mein CLI flags ke through token, domain root aur ports configure hote hain
 func main() {
+	controlAddr := flag.String("control", ":9000", "Control plane address (clients connect here)")
+	publicAddr := flag.String("public", ":8080", "Public HTTP address (visitors arrive here)")
+	domainRoot := flag.String("domain", "tunnel.dev", "Root domain, e.g. 20.1.2.3.sslip.io")
+	authToken := flag.String("token", "dev-secret-token", "Shared auth token for clients")
+	flag.Parse()
+
 	config.SetupLogger(true)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
 	// 1. In-Memory Registry (shared between both listeners)
 	reg := registry.NewRegistry()
-	go reg.StartCleaner(ctx,5*time.Second)
-	// 2. Start Public HTTP Listener (:8080) in background goroutine
+	go reg.StartCleaner(ctx, 5*time.Second)
+
+	// 2. Start Public HTTP Listener in background goroutine
 	go func() {
-		if err := httpserver.StartPublicListener(PublicAddr, reg, DomainRoot); err != nil && err != http.ErrServerClosed {
+		if err := httpserver.StartPublicListener(*publicAddr, reg, *domainRoot); err != nil && err != http.ErrServerClosed {
 			slog.Error("public listener failed", "err", err)
 		}
 	}()
 
-	// 3. Start Control Listener (:9000) for client connections
-	slog.Info("starting control server", "addr", ControlAddr)
-	err := server.StartListener(ctx, ControlAddr, AuthToken, DomainRoot, reg)
+	// 3. Start Control Listener for client connections
+	slog.Info("starting control server", "control_addr", *controlAddr, "public_addr", *publicAddr, "domain", *domainRoot)
+	err := server.StartListener(ctx, *controlAddr, *authToken, *domainRoot, reg)
 	if err != nil {
 		slog.Error("error starting control server", "err", err)
 	}
