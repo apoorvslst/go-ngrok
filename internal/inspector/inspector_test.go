@@ -1,10 +1,12 @@
 package inspector
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -201,5 +203,38 @@ func TestInspectorServer_Endpoints(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), "GoNgrok Traffic Inspector") {
 		t.Fatalf("dashboard missing title keyword")
+	}
+}
+
+func TestInspectorServer_DualMode_SelfHostedProvisionAndModeToggle(t *testing.T) {
+	storage := NewRingBuffer(10)
+	srv := NewServer(":0", storage, "http://localhost:3000")
+	srv.SetConfigPath(filepath.Join(t.TempDir(), ".tunnel.yaml"))
+	h := srv.Handler()
+
+	// 1. Default mode must be self_hosted
+	req := httptest.NewRequest(http.MethodGet, "/api/mode", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"self_hosted"`) {
+		t.Fatalf("expected default mode self_hosted, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. Flow 2: Self-hosted demo provision returns tun_live_... token and persists to config
+	provBody := bytes.NewBufferString(`{"provider":"demo","cloud_api_key":"demo_cloud_key_999"}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/self-hosted/provision", provBody)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusCreated || !strings.Contains(rr.Body.String(), `"tun_live_`) {
+		t.Fatalf("expected 201 with tun_live_ token, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Toggle to managed mode
+	toggleBody := bytes.NewBufferString(`{"mode":"managed"}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/mode", toggleBody)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"managed"`) {
+		t.Fatalf("expected mode managed after toggle, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
