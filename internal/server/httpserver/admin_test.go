@@ -203,3 +203,106 @@ func TestAdminAPI_TunnelsAndTokensLifecycle(t *testing.T) {
 		t.Fatalf("expected revoked token to fail validation")
 	}
 }
+
+func TestManagedAccessRequest_ApprovalWorkflow(t *testing.T) {
+	reg := registry.NewRegistry()
+	mem := store.NewMemoryStore()
+	srv := NewAdminServerWithStore(":0", reg, mem, "gorok.dev", "secret-admin")
+
+	// 1. User requests access with unique username (public route, no admin token)
+	submitBody := bytes.NewBufferString(`{"username":"rahul","email":"rahul@dev.io"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/public/access-request", submitBody)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on access request, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var submitResp struct {
+		RequestID  string `json:"request_id"`
+		PollSecret string `json:"poll_secret"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &submitResp); err != nil {
+		t.Fatalf("decode submit response: %v", err)
+	}
+	if submitResp.Status != "PENDING" || submitResp.RequestID == "" || submitResp.PollSecret == "" {
+		t.Fatalf("unexpected submit response: %+v", submitResp)
+	}
+
+	// 2. Before approval, user polling gets PENDING and NO token
+	req = httptest.NewRequest(http.MethodGet, "/api/public/access-request/"+submitResp.RequestID+"?secret="+submitResp.PollSecret, nil)
+	rr = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "tun_live_") {
+		t.Fatalf("expected PENDING with no token, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Stranger cannot approve without ADMIN_TOKEN
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/access-requests/"+submitResp.RequestID+"/approve", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 approving without admin token, got %d", rr.Code)
+	}
+
+	// 4. Admin lists pending requests and sees "rahul"
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/access-requests", nil)
+	req.Header.Set("Authorization", "Bearer secret-admin")
+	rr = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"rahul"`) {
+		t.Fatalf("expected rahul in admin queue, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 5. Admin approves the request
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/access-requests/"+submitResp.RequestID+"/approve", nil)
+	req.Header.Set("Authorization", "Bearer secret-admin")
+	rr = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on admin approve, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 6. User polls status again and now receives their real tun_live_... API key!
+	req = httptest.NewRequest(http.MethodGet, "/api/public/access-request/"+submitResp.RequestID+"?secret="+submitResp.PollSecret, nil)
+	rr = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 polling after approve, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var pollResp struct {
+		Status string `json:"status"`
+		Token  string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &pollResp)
+	if pollResp.Status != "APPROVED" || !strings.HasPrefix(pollResp.Token, "tun_live_") {
+		t.Fatalf("expected APPROVED with tun_live_ token, got %+v", pollResp)
+	}
+}
+
+func TestManagedAccessRequest_RateLimit(t *testing.T) {
+	reg := registry.NewRegistry()
+	mem := store.NewMemoryStore()
+	srv := NewAdminServerWithStore(":0", reg, mem, "gorok.dev", "secret-admin")
+
+	// Burst capacity is 5 per IP; 6th immediate request from same IP must get 429
+	for i := 1; i <= 5; i++ {
+		body := bytes.NewBufferString(`{"username":"spammer` + string(rune('0'+i)) + `","email":"s@dev.io"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/public/access-request", body)
+		req.RemoteAddr = "198.51.100.42:54321"
+		rr := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("attempt %d: expected 202, got %d: %s", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/public/access-request", bytes.NewBufferString(`{"username":"spammer6","email":"s@dev.io"}`))
+	req.RemoteAddr = "198.51.100.42:54322"
+	rr := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 6th burst request from same IP, got %d", rr.Code)
+	}
+}

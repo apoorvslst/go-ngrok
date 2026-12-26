@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/apoorvslst/go-ngrok/internal/server/access"
+	"github.com/apoorvslst/go-ngrok/internal/server/limiter"
 	"github.com/apoorvslst/go-ngrok/internal/server/registry"
 	"github.com/apoorvslst/go-ngrok/internal/store"
 )
@@ -48,8 +51,10 @@ func withAdminCORS(next http.Handler) http.Handler {
 	})
 }
 
-// registerAdminAPI mounts the protected JSON API under /api/admin/ for dashboards.
+// registerAdminAPI mounts the protected JSON API under /api/admin/ for dashboards,
+// plus the public managed-access request workflow under /api/public/access-request.
 func registerAdminAPI(mux *http.ServeMux, reg *registry.Registry, st store.Store, domainRoot, adminToken string) {
+	queue := access.NewAccessQueue()
 	apiMux := http.NewServeMux()
 
 	// GET /api/admin/status — summary counts & server capabilities
@@ -199,5 +204,156 @@ func registerAdminAPI(mux *http.ServeMux, reg *registry.Registry, st store.Store
 		})
 	})
 
+	// GET /api/admin/access-requests — list all pending, approved, and rejected requests
+	apiMux.HandleFunc("/api/admin/access-requests", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"requests": queue.List(),
+		})
+	})
+
+	// POST /api/admin/access-requests/{id}/approve OR /reject — admin approval gate
+	apiMux.HandleFunc("/api/admin/access-requests/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/api/admin/access-requests/")
+		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		if len(parts) != 2 {
+			writeJSONError(w, http.StatusBadRequest, "use /api/admin/access-requests/{id}/approve or /reject")
+			return
+		}
+		reqID, action := parts[0], parts[1]
+
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+
+		switch action {
+		case "approve":
+			approved, err := queue.Approve(ctx, reqID, st)
+			if err != nil {
+				status := http.StatusBadRequest
+				if errors.Is(err, access.ErrRequestNotFound) {
+					status = http.StatusNotFound
+				} else if errors.Is(err, access.ErrAlreadyDecided) {
+					status = http.StatusConflict
+				}
+				writeJSONError(w, status, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "approved",
+				"request": approved,
+			})
+		case "reject":
+			var body struct {
+				Reason string `json:"reason"`
+			}
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
+			rejected, err := queue.Reject(reqID, body.Reason)
+			if err != nil {
+				status := http.StatusBadRequest
+				if errors.Is(err, access.ErrRequestNotFound) {
+					status = http.StatusNotFound
+				} else if errors.Is(err, access.ErrAlreadyDecided) {
+					status = http.StatusConflict
+				}
+				writeJSONError(w, status, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "rejected",
+				"request": rejected,
+			})
+		default:
+			writeJSONError(w, http.StatusBadRequest, "unknown action; expected approve or reject")
+		}
+	})
+
+	// Public Flow 1 routes (no ADMIN_TOKEN required, protected by per-IP rate limiter + queue cap):
+	// 1. POST /api/public/access-request -> submit unique username + email for admin approval
+	// 2. GET  /api/public/access-request/{id}?secret=... -> check PENDING/APPROVED/REJECTED status
+	publicLimiter := limiter.NewRateLimiter(5.0, 0.2) // burst 5 requests per IP, refill 1 every 5s
+	publicMux := http.NewServeMux()
+	publicMux.HandleFunc("/api/public/access-request", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			clientIP = r.RemoteAddr
+		}
+		if !publicLimiter.AllowKey(clientIP) {
+			w.Header().Set("Retry-After", "5")
+			writeJSONError(w, http.StatusTooManyRequests, "too many access requests from this IP, try again shortly")
+			return
+		}
+		var body struct {
+			Username string `json:"username"`
+			Email    string `json:"email"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		req, secret, err := queue.Submit(body.Username, body.Email)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, access.ErrUsernameTaken) {
+				status = http.StatusConflict
+			} else if errors.Is(err, access.ErrQueueFull) {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"request_id":  req.ID,
+			"username":    req.Username,
+			"status":      req.Status,
+			"poll_secret": secret,
+			"message":     "Access request submitted. Waiting for server admin approval.",
+		})
+	})
+
+	publicMux.HandleFunc("/api/public/access-request/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		reqID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/public/access-request/"), "/")
+		secret := r.URL.Query().Get("secret")
+		if reqID == "" || secret == "" {
+			writeJSONError(w, http.StatusBadRequest, "request id and secret query param are required")
+			return
+		}
+		res, err := queue.CheckStatus(reqID, secret)
+		if err != nil {
+			status := http.StatusNotFound
+			if errors.Is(err, access.ErrInvalidSecret) {
+				status = http.StatusForbidden
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		payload := map[string]any{
+			"request_id":  res.ID,
+			"username":    res.Username,
+			"status":      res.Status,
+			"reason":      res.Reason,
+			"domain_root": domainRoot,
+		}
+		if res.Token != "" {
+			payload["token"] = res.Token
+		}
+		writeJSON(w, http.StatusOK, payload)
+	})
+
+	mux.Handle("/api/public/", withAdminCORS(publicMux))
 	mux.Handle("/api/admin/", withAdminCORS(requireBearerToken(adminToken, apiMux)))
 }
