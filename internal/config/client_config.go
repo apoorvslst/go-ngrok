@@ -46,10 +46,10 @@ func resolveValue(flagVal string,envKey string,fileVal string,defaultVal string)
 // LoadClientConfigFrom merges Flags > Env > UserConfig File > Defaults.
  func LoadClientConfigFrom(userCfg UserConfig,flagServer,flagToken string,flagPort int,flagSubdomain,flagHostHeader, flagBasicAuth, flagInspector string) ClientConfig{
 	return ClientConfig{
-		ServerAddr: resolveValue(flagServer, "TUNNEL_SERVER",userCfg.Server, DefaultServerAddr),
-		Token:      resolveValue(flagToken, "TUNNEL_TOKEN", userCfg.AuthToken,DefaultAuthToken),
+		ServerAddr: resolveValue(flagServer, "TUNNEL_SERVER", userCfg.ActiveServer(), DefaultServerAddr),
+		Token:      resolveValue(flagToken, "TUNNEL_TOKEN", userCfg.ActiveToken(), DefaultAuthToken),
 		LocalPort:  flagPort,
-		Subdomain:  resolveValue(flagSubdomain, "TUNNEL_SUBDOMAIN", "",""),
+		Subdomain:  resolveValue(flagSubdomain, "TUNNEL_SUBDOMAIN", userCfg.Username, ""),
 		HostHeader: resolveValue(flagHostHeader, "TUNNEL_HOST_HEADER","", ""),
 		BasicAuth:  resolveValue(flagBasicAuth, "TUNNEL_BASIC_AUTH","", ""),
 		Inspector:  resolveValue(flagInspector, "TUNNEL_INSPECTOR","", DefaultInspector),
