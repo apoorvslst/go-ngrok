@@ -9,6 +9,7 @@ import (
 	"time"           // Timeouts and UTC timestamps
 
 	"github.com/apoorvslst/go-ngrok/internal/server/registry" // Reads active tunnel count for /readyz
+	"github.com/apoorvslst/go-ngrok/internal/store"           // Optional admin API for token create/list/revoke
 	"github.com/prometheus/client_golang/prometheus/promhttp" // Serves Prometheus /metrics format
 )
 
@@ -53,9 +54,17 @@ func requireBearerToken(expectedToken string, next http.Handler) http.Handler {
 }
 
 // NewAdminServer builds the private observability server (e.g. ":9090").
+// Kept backwards-compatible; pass a Store via NewAdminServerWithStore to enable
+// the protected /api/admin/* JSON API for web dashboards.
+func NewAdminServer(addr string, reg *registry.Registry, adminToken string) *http.Server {
+	return NewAdminServerWithStore(addr, reg, nil, "", adminToken)
+}
+
+// NewAdminServerWithStore builds the private admin server (":9090") with both
+// observability routes and the Bearer-protected /api/admin/* JSON API.
 // It uses a fresh http.NewServeMux() instead of the global http.DefaultServeMux
 // so importing net/http/pprof never leaks diagnostic routes onto public port :8080.
-func NewAdminServer(addr string, reg *registry.Registry, adminToken string) *http.Server {
+func NewAdminServerWithStore(addr string, reg *registry.Registry, st store.Store, domainRoot, adminToken string) *http.Server {
 	mux := http.NewServeMux() // Private, isolated URL router just for :9090
 
 	// 1. Prometheus scrape endpoint
@@ -93,6 +102,9 @@ func NewAdminServer(addr string, reg *registry.Registry, adminToken string) *htt
 	pprofMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	pprofMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	mux.Handle("/debug/pprof/", requireBearerToken(adminToken, pprofMux))
+
+	// 5. Token-protected JSON API for web dashboards (list tunnels, create/list/revoke tokens)
+	registerAdminAPI(mux, reg, st, domainRoot, adminToken)
 
 	return &http.Server{
 		Addr:              addr,

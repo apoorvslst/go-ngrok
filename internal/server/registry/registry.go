@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -229,6 +230,44 @@ func (r *Registry) ActiveCount() int {
 		}
 	}
 	return count
+}
+
+// TunnelInfo is a safe snapshot of a registered tunnel for admin dashboards.
+// It intentionally omits the raw tunnel Token and BasicAuth password.
+type TunnelInfo struct {
+	Subdomain        string      `json:"subdomain"`
+	State            TunnelState `json:"state"`
+	ClientAddr       string      `json:"client_addr"`
+	CreatedAt        time.Time   `json:"created_at"`
+	GraceExpiry      *time.Time  `json:"grace_expiry,omitempty"`
+	BasicAuthEnabled bool        `json:"basic_auth_enabled"`
+}
+
+// List returns snapshots of all ACTIVE and GRACE_PERIOD tunnels sorted by subdomain.
+func (r *Registry) List() []TunnelInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]TunnelInfo, 0, len(r.tunnels))
+	for _, t := range r.tunnels {
+		var expiry *time.Time
+		if !t.GraceExpiry.IsZero() {
+			ts := t.GraceExpiry
+			expiry = &ts
+		}
+		out = append(out, TunnelInfo{
+			Subdomain:        t.Subdomain,
+			State:            t.State,
+			ClientAddr:       t.ClientAddr,
+			CreatedAt:        t.CreatedAt,
+			GraceExpiry:      expiry,
+			BasicAuthEnabled: t.BasicAuth != "",
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Subdomain < out[j].Subdomain
+	})
+	return out
 }
 
 /*

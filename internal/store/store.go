@@ -6,6 +6,7 @@ import (
 	"crypto/sha256" // One-way cryptographic hash (turns raw tokens into fixed 64-char hex fingerprints)
 	"encoding/hex" // Converts raw bytes to/from readable hexadecimal strings
 	"errors"       // Sentinel error values for callers to match with errors.Is()
+	"time"         // Timestamps for token metadata listings
 )
 
 // Sentinel errors allow callers (like PerformHandshake) to tell the difference
@@ -21,6 +22,23 @@ type AuthPrincipal struct {
 	UserID  int64  // Database ID of the developer account
 	TokenID int64  // Specific API key ID used for this connection
 	Email   string // Developer email (for logging/audit, never secrets)
+}
+
+// TokenInfo exposes safe metadata about an issued API key for admin dashboards.
+// Raw tokens and SHA-256 hashes are intentionally never included.
+type TokenInfo struct {
+	ID        int64      `json:"id"`
+	UserID    int64      `json:"user_id"`
+	Email     string     `json:"email"`
+	CreatedAt time.Time  `json:"created_at"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	Active    bool       `json:"active"`
+}
+
+// TokenLister is an optional Store capability used by the admin JSON API
+// to list token metadata without breaking minimal Store implementations.
+type TokenLister interface {
+	ListTokens(ctx context.Context) ([]TokenInfo, error)
 }
 
 // Store defines the Repository interface for auth, subdomain ownership, and session logs.

@@ -207,3 +207,35 @@ func (m *MemoryStore) RevokeToken(ctx context.Context, tokenID int64) error {
 	tok.revokedAt = &now
 	return nil
 }
+
+// ListTokens returns token metadata (never raw tokens or hashes) ordered by token ID.
+func (m *MemoryStore) ListTokens(ctx context.Context) ([]TokenInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]TokenInfo, 0, len(m.tokensByID))
+	for id := int64(1); id <= m.nextTokenID; id++ {
+		tok, ok := m.tokensByID[id]
+		if !ok {
+			continue
+		}
+		email := ""
+		if u := m.usersByID[tok.userID]; u != nil {
+			email = u.email
+		}
+		var revokedCopy *time.Time
+		if tok.revokedAt != nil {
+			t := *tok.revokedAt
+			revokedCopy = &t
+		}
+		out = append(out, TokenInfo{
+			ID:        tok.id,
+			UserID:    tok.userID,
+			Email:     email,
+			CreatedAt: tok.createdAt,
+			RevokedAt: revokedCopy,
+			Active:    tok.revokedAt == nil,
+		})
+	}
+	return out, nil
+}

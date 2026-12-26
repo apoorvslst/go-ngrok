@@ -176,6 +176,34 @@ func (p *PostgresStore) RevokeToken(ctx context.Context, tokenID int64) error {
 	return nil
 }
 
+// ListTokens returns token metadata (never raw tokens or hashes) for admin dashboards.
+func (p *PostgresStore) ListTokens(ctx context.Context) ([]TokenInfo, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT t.id, t.user_id, u.email, t.created_at, t.revoked_at
+		FROM tokens t
+		JOIN users u ON u.id = t.user_id
+		ORDER BY t.id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens query failed: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]TokenInfo, 0)
+	for rows.Next() {
+		var item TokenInfo
+		if err := rows.Scan(&item.ID, &item.UserID, &item.Email, &item.CreatedAt, &item.RevokedAt); err != nil {
+			return nil, fmt.Errorf("list tokens scan failed: %w", err)
+		}
+		item.Active = item.RevokedAt == nil
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list tokens rows error: %w", err)
+	}
+	return out, nil
+}
+
 /*
 Real-world picture (why Postgres is designed this way):
 

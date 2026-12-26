@@ -64,8 +64,8 @@ func main() {
 		}
 	}()
 
-	// 5. Start Private Admin Server (:9090) for /metrics, /healthz, /readyz, /debug/pprof/
-	adminSrv := httpserver.NewAdminServer(cfg.AdminAddr, reg, cfg.AdminToken)
+	// 5. Start Private Admin Server (:9090) for /metrics, /healthz, /readyz, /debug/pprof/, and /api/admin/*
+	adminSrv := httpserver.NewAdminServerWithStore(cfg.AdminAddr, reg, authStore, cfg.DomainRoot, cfg.AdminToken)
 	go func() {
 		slog.Info("admin observability listener starting", "addr", cfg.AdminAddr)
 		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
