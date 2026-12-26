@@ -3,9 +3,10 @@ ARCHITECTURE & LEARNING GUIDE
 Tunnel (Go-Ngrok)
 ========================================
 
-Complete Day 0 to Day 15 guide for
-building an ngrok-style reverse
-tunneling system from scratch in Go.
+Complete Day 0 to Day 16 guide + full
+User Manual for building and deploying
+an ngrok-style reverse tunneling system
+from scratch in Go.
 
 ----------------------------------------
 Phone-readable plain-text edition
@@ -22,6 +23,11 @@ Part 2 · Days 6-10
 Part 3 · Days 11-15
   Tracing, admin/pprof, WebSockets,
   Postgres auth, config, TLS & Docker
+Part 4 · Day 16
+  Live Azure deploy, Caddy DNS-01,
+  Cloudflare, Releases & bug fixes
+User Manual
+  Step-by-step usage, commands & fixes
 
 
 ========================================
@@ -70,6 +76,14 @@ PART 3 · Days 11-15: Security & Deploy
 FINALE
   Grand Master Map: End-to-End Request
   Journey (Days 1-15)
+
+PART 4 · Day 16: Going Live
+  Day 16: Azure VM, Swap, Caddy DNS-01,
+          Cloudflare, v1.0.0 & Bug Fixes
+
+USER MANUAL
+  Complete How-To, CLI Commands, Admin
+  Ops & Troubleshooting Cheat Sheet
 
 
 ========================================
@@ -292,35 +306,46 @@ Capitalization Rule (No module.exports):
   2. Channel (`chan`):
      - Node: EventEmitter / queue.
      - Go: typed pipe between goroutines:
+       // make() allocates typed channel
        ch := make(chan string)
+       // `<-` sends value into channel
        go func() { ch <- "hello" }()
+       // `<-ch` blocks & receives value
        msg := <-ch
 
   3. `defer`:
      - Node: try ... finally { close() }
      - Go: runs right before function
        returns (guaranteed cleanup!):
+       // Runs even if function errors out
        defer conn.Close()
 
   4. Error Handling (`if err != nil`):
      - Node: try { ... } catch (err) {}
      - Go: returns (value, error) pair:
+       // Go has no exceptions for normal
+       // errors — check err right away!
        data, err := doSomething()
        if err != nil {
+           // %w wraps err so errors.Is works
            return fmt.Errorf("fail: %w", err)
        }
 
   5. `context.Context` (`ctx`):
      - Node: AbortController / Signal.
      - Go: carries Ctrl+C and timeouts:
+       // Auto-cancels after 5 seconds
        ctx, cancel := context.WithTimeout(
            context.Background(), 5*time.Second)
+       // Frees internal timer on exit
        defer cancel()
 
   6. Structs & Methods (No Classes):
      - Node: class Tunnel { ... }
      - Go: data struct + receiver func:
+       // Data fields only (no methods inside)
        type Tunnel struct { Subdomain string }
+       // `(t *Tunnel)` attaches method to it
        func (t *Tunnel) Active() bool { return true }
 
   7. Interfaces (Implicit / Duck-Typed):
@@ -457,34 +482,63 @@ Point (our Cloud Server):
 ----------------------------------------
 Server Side — internal/server/listener.go
 
+  // ctx carries cancel/Ctrl+C signals
+  // (like AbortController in Node.js).
+  // Returned "error" is nil on success.
   func StartListener(ctx context.Context,
       addr string) error {
       lc := net.ListenConfig{}
+      // Bind TCP port :9000 using ctx.
+      // Go returns (value, err) pairs —
+      // always check err before using it!
       listener, err := lc.Listen(ctx, "tcp", addr)
       if err != nil {
+          // %w wraps original error so
+          // errors.Is() still works later.
           return fmt.Errorf("bind %s: %w", addr, err)
       }
+      // defer runs right before this func
+      // returns — guarantees port cleanup!
       defer listener.Close()
 
+      // WaitGroup counts running goroutines
+      // so we don't quit mid-connection.
       var wg sync.WaitGroup
+      // Background watcher goroutine:
       go func() {
+          // Blocks until Ctrl+C closes ctx
           <-ctx.Done()
-          listener.Close() // unblocks Accept()
+          // Closing listener forces Accept()
+          // below to wake up & return error.
+          listener.Close()
       }()
 
+      // In Go, `for {}` = `while (true)`
       for {
+          // Pauses until a laptop dials in
           conn, err := listener.Accept()
           if err != nil {
+              // select picks whichever channel
+              // is ready first (no blocking if
+              // default: is present).
               select {
               case <-ctx.Done():
+                  // Wait for active clients
+                  // to finish before exiting.
                   wg.Wait()
                   return nil
               default:
+                  // Temporary error -> keep going
                   continue
               }
           }
+          // Add(1) MUST run BEFORE `go func`
+          // to avoid racing with wg.Wait()!
           wg.Add(1)
+          // Pass conn as param `c` so each
+          // goroutine gets its own socket.
           go func(c net.Conn) {
+              // Subtracts 1 when client ends
               defer wg.Done()
               handleConnection(c)
           }(conn)
@@ -494,6 +548,8 @@ Server Side — internal/server/listener.go
 Client Side — internal/client/connector.go
 
   func Connect(addr string) (net.Conn, error) {
+      // Dials OUT through home NAT/Wi-Fi.
+      // net.Conn is a 2-way Read/Write pipe.
       conn, err := net.Dial("tcp", addr)
       if err != nil {
           return nil, fmt.Errorf("dial: %w", err)
@@ -502,11 +558,15 @@ Client Side — internal/client/connector.go
   }
 
   func HandleEcho(conn net.Conn) {
+      // `_, _` discards (bytes, error)
+      // return values explicitly (Go won't
+      // allow unused variables!).
       // Goroutine 1: Keyboard -> Server
       go func() {
           _, _ = io.Copy(conn, os.Stdin)
       }()
-      // Main thread: Server -> Screen
+      // Current goroutine: Server -> Screen
+      // Blocks until the server hangs up.
       _, _ = io.Copy(os.Stdout, conn)
   }
 
@@ -631,32 +691,47 @@ On Day 2, we add:
 ----------------------------------------
 Codec — internal/protocol/codec.go
 
+  // `any` is Go's alias for interface{}
+  // (accepts any struct type).
+  // `io.Writer` accepts net.Conn, files,
+  // buffers — anything with Write().
   func WriteMessage(w io.Writer, msg any) error {
       if w == nil {
           return errors.New("nil writer")
       }
+      // Encode() converts struct -> JSON
+      // and appends '\n' automatically!
       return json.NewEncoder(w).Encode(msg)
   }
 
+  // `[T any]` = Go Generics (like TS <T>)
+  // Returns (*T, error): pointer avoids
+  // copying large structs on return.
   func ReadMessage[T any](r io.Reader) (*T, error) {
       if r == nil {
           return nil, errors.New("nil reader")
       }
-      var target T
-      var buf []byte
+      var target T        // zero-value struct
+      var buf []byte      // dynamic byte slice
+      // make() allocates a 1-byte buffer
       singleByte := make([]byte, 1)
 
-      // Read 1 byte at a time so we never
-      // steal bytes from Yamux right after!
+      // Read 1 byte at a time so we NEVER
+      // over-read bytes belonging to Yamux
+      // which starts right after '\n'!
       for {
           n, err := r.Read(singleByte)
           if n > 0 {
+              // append() grows slice as needed
               buf = append(buf, singleByte[0])
               if singleByte[0] == '\n' {
-                  break
+                  break // full JSON line read!
               }
           }
           if err != nil {
+              // errors.Is safely checks wrapped
+              // errors (better than == in Go).
+              // EOF with data = clean last line.
               if errors.Is(err, io.EOF) &&
                   len(buf) > 0 {
                   break
@@ -664,19 +739,27 @@ Codec — internal/protocol/codec.go
               return nil, err
           }
       }
+      // &target passes memory address so
+      // Unmarshal fills `target` in place.
       if err := json.Unmarshal(buf, &target); err != nil {
           return nil, err
       }
-      return &target, nil
+      return &target, nil // return pointer
   }
 
 Server Handshake — internal/server/handshake.go
 
+  // Reject silent Slowloris callers if
+  // nothing arrives within 5 seconds.
   _ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+  // Zero time `time.Time{}` disables the
+  // deadline so live Yamux stays open!
   defer func() {
       _ = conn.SetReadDeadline(time.Time{})
   }()
 
+  // Call generic helper with HelloMessage
+  // type inside square brackets [...]
   hello, err := protocol.ReadMessage[protocol.HelloMessage](conn)
   // Validates hello.Type == MsgHello,
   // token, subdomain rules (3-30 chars,
@@ -686,14 +769,18 @@ Server Handshake — internal/server/handshake.go
 
 Client Handshake — internal/client/handshake.go
 
+  // Struct literal: fills named fields
   hello := protocol.HelloMessage{
       Type:             protocol.MsgHello,
       Token:            token,
       DesiredSubdomain: subdomain,
       ClientVersion:    "1.0.0",
+      // Built-in OS name: windows/linux/darwin
       OSPlatform:       runtime.GOOS,
   }
+  // Write Hello JSON + '\n' to TCP pipe
   _ = protocol.WriteMessage(conn, hello)
+  // Wait for server's AuthResponseMessage
   resp, err := protocol.ReadMessage[protocol.AuthResponseMessage](conn)
 
 
@@ -809,14 +896,21 @@ On Day 3, we add Yamux:
 ----------------------------------------
 Server — internal/server/session.go
 
+  // Wraps raw net.Conn in a Yamux server
+  // session (virtual stream manager).
   func NewYamuxServerSession(conn net.Conn) (*yamux.Session, error) {
       cfg := yamux.DefaultConfig()
+      // Background PING/PONG detects dead
+      // laptops even during quiet periods.
       cfg.EnableKeepAlive = true
       cfg.KeepAliveInterval = 15 * time.Second
+      // Prevents stuck writes hanging forever
       cfg.ConnectionWriteTimeout = 10 * time.Second
       // Day 14 widens these for 1,000+ streams:
       cfg.AcceptBacklog = 1024
+      // 512 KB flow window per virtual stream
       cfg.MaxStreamWindowSize = 512 * 1024
+      // Server side uses even stream IDs
       return yamux.Server(conn, cfg)
   }
 
@@ -828,18 +922,28 @@ Client — internal/client/session.go &
       cfg.EnableKeepAlive = true
       cfg.KeepAliveInterval = 15 * time.Second
       cfg.ConnectionWriteTimeout = 10 * time.Second
+      // Must match server backlog/window!
       cfg.AcceptBacklog = 1024
       cfg.MaxStreamWindowSize = 512 * 1024
+      // Client side uses odd stream IDs
       return yamux.Client(conn, cfg)
   }
 
   func ListenForServerStreams(session *yamux.Session,
       localTargetAddr string) {
+      // Loop forever accepting new visitors
       for {
+          // Blocks until server opens a
+          // virtual stream (or pipe closes).
           stream, err := session.AcceptStream()
           if err != nil {
-              return // tunnel closed
+              // Session closed -> exit loop
+              return
           }
+          // Spawn 1 tiny goroutine (~2 KB)
+          // per visitor so requests run in
+          // parallel without blocking each
+          // other!
           go forwarder.ForwardToLocal(stream, localTargetAddr)
       }
   }
@@ -960,21 +1064,37 @@ On Day 4, we build:
 ----------------------------------------
 Registry — internal/server/registry/registry.go
 
+  // Capitalized struct/funcs = exported
+  // (public). Lowercase fields = private!
   type Registry struct {
+      // RWMutex allows MANY concurrent
+      // readers OR 1 exclusive writer.
       mu       sync.RWMutex
+      // Go map (like JS Object/Map) — NOT
+      // thread-safe without `mu` above!
       tunnels  map[string]*Tunnel
+      // Callback function field (Day 14)
       onExpire func(subdomain string)
   }
 
+  // Constructor pattern: always allocate
+  // maps with make()! Writing to a nil
+  // map panics at runtime in Go.
   func NewRegistry() *Registry {
       return &Registry{
           tunnels: make(map[string]*Tunnel),
       }
   }
 
+  // Pointer receiver `(r *Registry)` is
+  // MANDATORY on structs with a Mutex —
+  // value receiver would COPY the lock!
   func (r *Registry) Get(sub string) (*Tunnel, bool) {
+      // Shared read lock: 1000 visitors can
+      // read simultaneously without waiting.
       r.mu.RLock()
       defer r.mu.RUnlock()
+      // Comma-ok idiom: ok=false if missing
       t, ok := r.tunnels[sub]
       if !ok || t.State != StateActive {
           return nil, false
@@ -984,17 +1104,24 @@ Registry — internal/server/registry/registry.go
 
 Router — internal/server/router/router.go
 
+  // Grouped param types: both hostHeader
+  // and rootDomain are strings.
   func ExtractSubdomain(hostHeader,
       rootDomain string) (string, error) {
+      // Strips ":8080" safely (IPv6 aware)
       host, _, err := net.SplitHostPort(hostHeader)
       if err != nil {
-          host = hostHeader // no port is fine
+          // No port in Host header -> use raw
+          host = hostHeader
       }
+      // DNS hostnames are case-insensitive
       host = strings.ToLower(host)
       suffix := "." + strings.ToLower(rootDomain)
+      // Reject requests for wrong root domain
       if !strings.HasSuffix(host, suffix) {
           return "", fmt.Errorf("invalid host")
       }
+      // "rahul.tunnel.dev" -> "rahul"
       return strings.TrimSuffix(host, suffix), nil
   }
 
@@ -1114,28 +1241,44 @@ loop works end-to-end!
 ----------------------------------------
 Server — internal/server/proxy/proxy.go
 
+  // ReverseProxy forwards visitor HTTP
+  // requests & streams responses back.
   proxy := &httputil.ReverseProxy{
+      // Director rewrites outgoing request
+      // metadata before forwarding it.
       Director: func(req *http.Request) {
           req.URL.Scheme = "http"
           req.URL.Host = r.Host
           req.Host = r.Host
       },
+      // Transport controls HOW Go opens
+      // the connection to the backend.
       Transport: &http.Transport{
+          // THE CORE NGROK TRICK:
+          // Instead of net.Dial("tcp", ...),
+          // open a virtual Yamux stream down
+          // the laptop's existing :9000 pipe!
           DialContext: func(ctx context.Context,
               network, addr string) (net.Conn, error) {
               return tunnel.Session.OpenStream()
           },
       },
   }
+  // Runs Director -> Transport -> copies
+  // response straight to visitor `w`!
   proxy.ServeHTTP(w, r)
 
 Client — internal/client/forwarder/forwarder.go
 
   func ForwardToLocal(stream net.Conn,
       localAddr string) {
+      // Always close Yamux stream on exit
       defer stream.Close()
+      // Dial Rahul's local app (e.g. :3000)
       localConn, err := net.Dial("tcp", localAddr)
       if err != nil {
+          // Raw HTTP response written back
+          // over the stream (no http.Server!)
           raw502 := "HTTP/1.1 502 Bad Gateway\r\n" +
               "Content-Type: text/plain\r\n\r\n" +
               "Local app offline.\n"
@@ -1144,15 +1287,23 @@ Client — internal/client/forwarder/forwarder.go
       }
       defer localConn.Close()
 
+      // Buffered channel (capacity = 2) so
+      // BOTH goroutines can drop their error
+      // and exit cleanly even though we only
+      // read `<-errChan` ONCE below!
+      // (Unbuffered = 2nd goroutine leaks!)
       errChan := make(chan error, 2)
+      // Pipe 1: Visitor -> Local App
       go func() {
           _, e := io.Copy(localConn, stream)
           errChan <- e
       }()
+      // Pipe 2: Local App -> Visitor
       go func() {
           _, e := io.Copy(stream, localConn)
           errChan <- e
       }()
+      // Wait for EITHER side to finish/fail
       <-errChan
   }
 
@@ -1269,11 +1420,16 @@ Server — internal/server/registry/registry.go
 
   func (r *Registry) MarkGracePeriod(sub string,
       graceDuration time.Duration) {
+      // Exclusive write lock (blocks reads
+      // & other writes while mutating map)
       r.mu.Lock()
       defer r.mu.Unlock()
       if t, ok := r.tunnels[sub]; ok {
+          // Hold table for 45s instead of
+          // deleting the subdomain right away
           t.State = StateGracePeriod
           t.GraceExpiry = time.Now().Add(graceDuration)
+          // Release dead socket for GC
           t.Session = nil
       }
   }
@@ -1286,16 +1442,20 @@ Server — internal/server/registry/registry.go
       if !ok || t.State != StateGracePeriod {
           return errors.New("not in grace period")
       }
+      // Expired? Clean up & reject!
       if time.Now().After(t.GraceExpiry) {
           delete(r.tunnels, sub)
           return errors.New("grace period expired")
       }
+      // Wrong token = stranger hijacking!
       if t.Token != token {
           return errors.New("unauthorized token")
       }
+      // Same owner returned -> restore live
       t.State = StateActive
       t.Session = newSession
       t.ClientAddr = addr
+      // Reset expiry to zero time
       t.GraceExpiry = time.Time{}
       return nil
   }
@@ -1305,21 +1465,34 @@ Client — internal/client/reconnect.go
   attempt := 0
   for {
       attempt++
+      // Run op() (connect + Yamux loop).
+      // nil error = clean intentional stop.
       if err := op(); err == nil { return nil }
+      // Stop immediately on fatal auth err
+      // (no point retrying wrong password!)
       if errors.Is(err, ErrPermanent) { return err }
+      // ctx.Err() != nil means Ctrl+C hit
       if ctx.Err() != nil { return ctx.Err() }
 
+      // Exponential backoff: 1s, 2s, 4s, 8s
+      // (Go math.Pow uses float64!)
       calc := float64(cfg.BaseDelay) *
           math.Pow(2, float64(attempt-1))
+      // Cap delay so we don't wait hours
       if calc > float64(cfg.MaxDelay) {
           calc = float64(cfg.MaxDelay)
       }
+      // Full Jitter: random value in [0, calc)
+      // spreads reconnects smoothly over time
       jitter := time.Duration(rand.Float64() * calc)
 
+      // select wakes up INSTANTLY on Ctrl+C
+      // instead of freezing like time.Sleep!
       select {
       case <-ctx.Done():
           return ctx.Err()
       case <-time.After(jitter):
+          // Jitter timer finished -> retry!
       }
   }
 
@@ -1427,15 +1600,19 @@ RingBuffer — internal/inspector/storage.go
   type RingBuffer struct {
       mu       sync.RWMutex
       capacity int
+      // Fixed-size slice of struct pointers
       items    []*RequestRecord
-      cursor   int
-      isFull   bool
+      cursor   int  // next slot index (0..99)
+      isFull   bool // true after wrapping once
   }
 
   func (rb *RingBuffer) Add(rec *RequestRecord) {
       rb.mu.Lock()
       defer rb.mu.Unlock()
+      // Overwrites oldest item once full
       rb.items[rb.cursor] = rec
+      // Modulo (%) wraps 100 back to 0!
+      // Keeps RAM flat forever (O(1) write).
       rb.cursor = (rb.cursor + 1) % rb.capacity
       if rb.cursor == 0 {
           rb.isFull = true
@@ -1444,26 +1621,44 @@ RingBuffer — internal/inspector/storage.go
 
 Capture — internal/inspector/capture.go
 
+  // bytes.Buffer grows in memory & acts
+  // as an io.Writer for TeeReader.
   var captureBuf bytes.Buffer
+  // Cap read at 1 MB so a huge upload
+  // never exhausts laptop RAM (OOM).
   limited := io.LimitReader(req.Body, maxCaptureBytes)
+  // TeeReader splits read stream: bytes
+  // return to ReadAll AND copy to buffer!
   tee := io.TeeReader(limited, &captureBuf)
   bodyBytes, err := io.ReadAll(tee)
+  // Cast int -> int64 (Go never converts
+  // numeric types implicitly!)
   if int64(len(bodyBytes)) >= maxCaptureBytes {
       record.IsTruncated = true
   }
+  // Stitch captured bytes BACK in front of
+  // any unread bytes; NopCloser adds dummy
+  // Close() to satisfy io.ReadCloser.
   req.Body = io.NopCloser(
       io.MultiReader(bytes.NewReader(bodyBytes), req.Body))
 
 Replay — internal/inspector/replay.go
 
+  // Wrap saved string -> []byte -> Reader
   bodyReader := bytes.NewReader([]byte(record.RequestBody))
   req, _ := http.NewRequest(record.Method, targetURL, bodyReader)
+  // range iterates map key/value pairs
   for k, v := range record.Headers {
+      // Skip original Host so Go sets
+      // targetURL's localhost:3000 Host!
       if strings.ToLower(k) != "host" {
           req.Header.Set(k, v)
       }
   }
+  // Mark header so dev can spot replays
   req.Header.Set("X-GoNgrok-Replayed", "true")
+  // Always set Timeout on custom Clients
+  // (default http.Client waits forever!)
   resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 
 
@@ -1580,13 +1775,18 @@ Rate Limiter — internal/server/limiter/rate_limiter.go
       b.mu.Lock()
       defer b.mu.Unlock()
       now := time.Now()
+      // Seconds since last request (float64)
       elapsed := now.Sub(b.lastRefillTime).Seconds()
       b.lastRefillTime = now
 
+      // Refill tokens smoothly over time
       b.tokens += elapsed * b.refillRateSec
+      // Cap at burst capacity (no infinite
+      // hoarding during idle hours!)
       if b.tokens > b.capacity {
           b.tokens = b.capacity
       }
+      // Spend 1 token if available
       if b.tokens >= 1.0 {
           b.tokens -= 1.0
           return true
@@ -1597,11 +1797,15 @@ Rate Limiter — internal/server/limiter/rate_limiter.go
 Semaphore — internal/server/proxy/semaphore.go
 
   type StreamSemaphore struct {
+      // struct{} takes ZERO bytes of RAM!
+      // Buffered channel size = max streams.
       tokens chan struct{}
       max    int
   }
 
   func (s *StreamSemaphore) TryAcquire() bool {
+      // Non-blocking send: default runs
+      // instantly if channel buffer is full.
       select {
       case s.tokens <- struct{}{}:
           return true
@@ -1611,6 +1815,7 @@ Semaphore — internal/server/proxy/semaphore.go
   }
 
   func (s *StreamSemaphore) Release() {
+      // Non-blocking receive frees 1 slot
       select {
       case <-s.tokens:
       default: // safe against double release
@@ -1619,18 +1824,31 @@ Semaphore — internal/server/proxy/semaphore.go
 
 Recoverer — internal/server/middleware/recovery.go
 
+  // Middleware pattern in Go: takes an
+  // http.Handler and returns a wrapped one
+  // (like Express `(req, res, next)`!).
   func Recoverer(next http.Handler) http.Handler {
+      // http.HandlerFunc adapts a plain func
+      // to satisfy the http.Handler interface
       return http.HandlerFunc(func(w http.ResponseWriter,
           r *http.Request) {
+          // defer recover() MUST be inside the
+          // same goroutine that may panic!
           defer func() {
+              // recover() returns nil normally,
+              // or the panic value if crashed.
               if rvr := recover(); rvr != nil {
+                  // debug.Stack() captures exact
+                  // file + line trace for logs!
                   slog.Error("panic recovered",
                       "error", rvr,
                       "stack", string(debug.Stack()))
+                  // Reply 500; server stays UP!
                   http.Error(w, "500 Internal Server Error",
                       http.StatusInternalServerError)
               }
           }()
+          // Pass request to next handler
           next.ServeHTTP(w, r)
       })
   }
@@ -1735,16 +1953,22 @@ The Go ResponseWriter Trap:
 Server — internal/metrics/metrics.go
 
   type ResponseWriterWrapper struct {
+      // Struct embedding (NO field name!):
+      // promotes Header() automatically so
+      // this struct IS an http.ResponseWriter
       http.ResponseWriter
-      StatusCode   int
-      BytesWritten int64
+      StatusCode   int   // saved for Prom
+      BytesWritten int64 // saved byte count
   }
 
+  // Override WriteHeader to spy on code
+  // BEFORE delegating to real writer.
   func (rw *ResponseWriterWrapper) WriteHeader(code int) {
       rw.StatusCode = code
       rw.ResponseWriter.WriteHeader(code)
   }
 
+  // Override Write to sum response bytes
   func (rw *ResponseWriterWrapper) Write(b []byte) (int, error) {
       n, err := rw.ResponseWriter.Write(b)
       rw.BytesWritten += int64(n)
@@ -1755,6 +1979,8 @@ Server — internal/metrics/metrics.go
 Client — internal/client/telemetry/dashboard.go
 
   type ClientStats struct {
+      // int64 required by sync/atomic ops
+      // (race-free counters, NO mutex!).
       TotalRequests int64
       ActiveStreams int64
       TotalBytesIn  int64
@@ -1764,9 +1990,13 @@ Client — internal/client/telemetry/dashboard.go
 
   func (td *TerminalDashboard) RecordRequest(
       latencyMs, bytesIn, bytesOut int64) {
+      // `&` passes field's memory address
+      // so CPU increments it atomically in
+      // ONE uninterruptible instruction!
       atomic.AddInt64(&td.Stats.TotalRequests, 1)
       atomic.AddInt64(&td.Stats.TotalBytesIn, bytesIn)
       atomic.AddInt64(&td.Stats.TotalBytesOut, bytesOut)
+      // Store overwrites latest latency ms
       atomic.StoreInt64(&td.Stats.LastLatencyMs, latencyMs)
   }
 
@@ -1869,30 +2099,45 @@ With Day 10 Lifecycle Drain:
 Server — internal/server/lifecycle/shutdown.go
 
   func WaitForSignal() {
+      // Buffered cap=1 so OS signal isn't
+      // missed if Go isn't waiting yet!
       sigChan := make(chan os.Signal, 1)
+      // Subscribe to Ctrl+C & Docker stop
       signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+      // Blocks until 1st signal arrives
       sig := <-sigChan
       slog.Info("shutdown signal trapped", "sig", sig.String())
+      // Background listener: 2nd Ctrl+C
+      // acts as emergency force-quit valve
       go func() {
           secondSig := <-sigChan
           slog.Warn("emergency force quit", "sig", secondSig.String())
-          os.Exit(1)
+          os.Exit(1) // immediate exit
       }()
   }
 
   func ShutdownHTTP(srv *http.Server,
       timeout time.Duration) error {
+      // Give active requests up to `timeout`
+      // to finish before hard-closing them.
       ctx, cancel := context.WithTimeout(
           context.Background(), timeout)
+      // Always cancel derived ctx to free
+      // its internal timer immediately!
       defer cancel()
+      // Stops new accepts; drains active ones
       return srv.Shutdown(ctx)
   }
 
 Client — cmd/client/cli/http.go & root.go
 
+  // Modern Go shortcut: cancels `ctx`
+  // automatically when user hits Ctrl+C!
   ctx, stop := signal.NotifyContext(
       context.Background(), os.Interrupt)
+  // Releases signal hook on function exit
   defer stop()
+  // Closes local :4040 web UI cleanly
   defer inspectorServer.Close()
   // Validates port 1..65535, runs
   // RetryWithBackoff(ctx, ...)
@@ -2010,33 +2255,53 @@ Three everyday bugs we solve on Day 11:
 ----------------------------------------
 RequestID — internal/server/middleware/request_id.go
 
+  // Unexported 0-byte struct used as a
+  // context key so NO other package can
+  // collide with string keys like "id"!
   type ctxKeyRequestID struct{}
 
   id := r.Header.Get("X-Request-Id")
   if id == "" {
+      // crypto/rand uses OS secure entropy
+      // (6 random bytes -> 12 hex chars)
       b := make([]byte, 6)
       _, _ = rand.Read(b)
       id = hex.EncodeToString(b)
   }
+  // Context is immutable: WithValue()
+  // returns a NEW derived context!
   ctx := context.WithValue(r.Context(), ctxKeyRequestID{}, id)
+  // Echo trace ID back to caller & logs
   w.Header().Set("X-Request-Id", id)
   r.Header.Set("X-Request-Id", id)
+  // Attach updated ctx via r.WithContext
   next.ServeHTTP(w, r.WithContext(ctx))
 
 Admin — internal/server/httpserver/admin.go
 
+  // Dedicated ServeMux isolates private
+  // :9090 routes from public :8080!
+  // (Avoids global DefaultServeMux leak)
   mux := http.NewServeMux()
+  // Handle() takes http.Handler interface
   mux.Handle("/metrics", promhttp.Handler())
+  // HandleFunc() takes plain func(w, r)
   mux.HandleFunc("/healthz", ...)
   mux.HandleFunc("/readyz", ...)
+  // Wrap pprof with Bearer token check
   mux.Handle("/debug/pprof/",
       requireBearerToken(adminToken, pprofMux))
 
 Host Rewrite — internal/client/forwarder/rewrite.go
 
   originalHost := req.Host
+  // GO GOTCHA: req.Write() sends req.Host
+  // and IGNORES req.Header["Host"]!
+  // Always update BOTH fields together.
   req.Host = hostOverride
   req.Header.Set("Host", hostOverride)
+  // Preserve real public domain so local
+  // app can still build absolute URLs.
   if originalHost != "" &&
       req.Header.Get("X-Forwarded-Host") == "" {
       req.Header.Set("X-Forwarded-Host", originalHost)
@@ -2160,17 +2425,25 @@ Four production features arrive today:
 ----------------------------------------
 Wrapper — internal/metrics/metrics.go
 
+  // Named return values? No — explicit
+  // tuple (net.Conn, *bufio.ReadWriter, error).
   func (rw *ResponseWriterWrapper) Hijack() (
       net.Conn, *bufio.ReadWriter, error) {
+      // Type assertion `x.(Interface)`:
+      // checks if wrapped writer supports WS
       h, ok := rw.ResponseWriter.(http.Hijacker)
       if !ok {
           return nil, nil, errors.New("no hijacker")
       }
+      // Record 101 Switching Protocols code
       rw.StatusCode = http.StatusSwitchingProtocols
+      // Hand raw TCP socket to WS handler!
       return h.Hijack()
   }
 
   func (rw *ResponseWriterWrapper) Flush() {
+      // Type assertion for SSE/AI streaming:
+      // pushes buffered chunks immediately!
       if f, ok := rw.ResponseWriter.(http.Flusher); ok {
           f.Flush()
       }
@@ -2179,13 +2452,21 @@ Wrapper — internal/metrics/metrics.go
 WebSocket — internal/server/proxy/websocket.go
 
   stream, err := session.OpenStream()
+  // Hijack takes raw TCP socket away from
+  // net/http so we pipe WS frames directly.
   clientConn, brw, err := hijacker.Hijack()
+  // Run in goroutine because after Hijack,
+  // http.Server cancels r.Context()!
   go func() {
+      // LIFO order: releaseFn runs first,
+      // then stream.Close, then clientConn!
       defer clientConn.Close()
       defer stream.Close()
       defer releaseFn()
+      // Forward original HTTP Upgrade req
       _ = r.Write(stream)
-      // Flush bytes already read into brw!
+      // Flush any early WS bytes that Go's
+      // bufio reader already pulled ahead!
       if brw != nil && brw.Reader.Buffered() > 0 {
           buf := make([]byte, brw.Reader.Buffered())
           if n, e := brw.Read(buf); e == nil && n > 0 {
@@ -2197,10 +2478,15 @@ WebSocket — internal/server/proxy/websocket.go
 
 Basic Auth — internal/server/middleware/basicauth.go
 
+  // Built-in parser decodes Base64 header
   user, pass, ok := r.BasicAuth()
   provided := user + ":" + pass
+  // ConstantTimeCompare takes identical
+  // CPU time even if byte 0 is wrong
+  // (prevents timing side-channel leaks!).
   if !ok || subtle.ConstantTimeCompare(
       []byte(provided), []byte(expectedCreds)) != 1 {
+      // Triggers native browser login popup
       w.Header().Set("WWW-Authenticate",
           `Basic realm="Restricted Tunnel Access"`)
       http.Error(w, "401 Unauthorized", 401)
@@ -2324,27 +2610,41 @@ Schema — migrations/001_init.sql
 
 Store — internal/store/postgres.go
 
-  // Atomic ownership claim (no race!)
+  // Backticks (`...`) = multi-line raw
+  // string literal (ideal for SQL!).
+  // `$1, $2` are parameterized values —
+  // blocks SQL injection completely!
+  // ON CONFLICT DO NOTHING lets Postgres
+  // PRIMARY KEY pick 1 winner atomically
+  // if two users race for "demo" at once.
   _, err := p.pool.Exec(ctx, `
       INSERT INTO subdomains (name, user_id)
       VALUES ($1, $2)
       ON CONFLICT (name) DO NOTHING
   `, subdomain, userID)
   var ownerID int64
+  // QueryRow fetches 1 row; .Scan(&x)
+  // writes DB column into local variable!
   err = p.pool.QueryRow(ctx,
       `SELECT user_id FROM subdomains WHERE name = $1`,
       subdomain).Scan(&ownerID)
+  // Another user already owns it!
   if ownerID != userID {
       return ErrSubdomainTaken
   }
 
 Admin CLI — cmd/tunnel-admin/main.go
+  // Standalone SSH binary (never HTTP!)
+  // Prints raw `tun_live_...` key ONCE.
   tunnel-admin create-user  --email rahul@... --dsn "$DSN"
   tunnel-admin revoke-token --id 7            --dsn "$DSN"
 
 Client Abort — internal/client/handshake.go & reconnect.go
   if !resp.Success {
       err := fmt.Errorf("rejected: %s", resp.ErrorMessage)
+      // Wrap as ErrPermanent so reconnect
+      // loop stops immediately instead of
+      // retrying a bad key forever!
       if resp.Fatal {
           return nil, NewPermanentError(err)
       }
@@ -2446,26 +2746,40 @@ On Day 14:
 4. How We Implemented It
 ----------------------------------------
 Server — internal/config/server_config.go
+  // Reads Flags > Env > Defaults and
+  // masks secret tokens in startup logs.
   cfg := config.LoadServerConfig()
-  cfg.PrintBanner() // masks secrets!
+  cfg.PrintBanner()
 
 Leak Fix — internal/server/proxy/proxy.go
+  // 0-byte done channel used purely as a
+  // broadcast signal! Closing a channel
+  // wakes ALL waiting `<-reqDone` cases!
   reqDone := make(chan struct{})
+  // Fires when HTTP request completes ->
+  // stops watcher goroutine (zero leak!)
   defer close(reqDone)
   go func() {
       select {
       case <-ctx.Done():
+          // Visitor hung up -> kill stream
           _ = stream.Close()
       case <-reqDone:
+          // Request finished normally -> exit
       }
   }()
 
 Eviction — internal/server/registry/registry.go
   r.mu.Lock()
-  // collect expired []string & delete
+  // Collect expired []string & delete
+  // Copy func pointer while holding lock
   cb := r.onExpire
-  r.mu.Unlock() // UNLOCK BEFORE callback!
+  // CRITICAL: unlock BEFORE calling cb!
+  // Calling TunnelProxy lock inside our
+  // lock could cause AB-BA deadlock!
+  r.mu.Unlock()
   if cb != nil {
+      // `range` ignores index with `_`
       for _, sub := range expired {
           cb(sub)
       }
@@ -2475,7 +2789,9 @@ Client — internal/config/file_config.go &
          cmd/client/cli/config.go
   tunnel config add-authtoken tun_live_...
   tunnel config show  # masked output!
-  // Uses cmd.OutOrStdout() for clean tests
+  // cmd.OutOrStdout() writes to a test
+  // bytes.Buffer instead of hardcoded
+  // os.Stdout — makes CLI easy to test!
 
 
 5. Where It Sits in Architecture
@@ -2596,19 +2912,27 @@ Two paths need encryption:
 ----------------------------------------
 Server TLS — internal/server/listener.go
 
+  // Wraps any net.Listener in TLS 1.2+
+  // (Yamux works unchanged because
+  // *tls.Conn implements net.Conn!).
   func wrapControlTLS(base net.Listener,
       certFile, keyFile string) (net.Listener, error) {
+      // Both empty = dev plain-TCP mode
       if certFile == "" && keyFile == "" {
           slog.Warn("control listener running WITHOUT TLS")
           return base, nil
       }
+      // Half-configured TLS = fail fast!
       if certFile == "" || keyFile == "" {
           return nil, fmt.Errorf("both tls-cert and tls-key required")
       }
+      // Read PEM cert + private key pair
       cert, err := tls.LoadX509KeyPair(certFile, keyFile)
       if err != nil {
           return nil, err
       }
+      // Slice literal `[]tls.Certificate{...}`
+      // Enforces modern TLS 1.2+ minimum!
       return tls.NewListener(base, &tls.Config{
           Certificates: []tls.Certificate{cert},
           MinVersion:   tls.VersionTLS12,
@@ -2617,31 +2941,44 @@ Server TLS — internal/server/listener.go
 
 Client TLS — internal/client/connector.go
 
+  // Dialer timeout prevents hanging if
+  // server firewall drops packets silently
   dialer := &net.Dialer{Timeout: 10 * time.Second}
   if !useTLS {
       return dialer.Dial("tcp", addr)
   }
+  // Wraps TCP dial + TLS handshake in 1!
   return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
       MinVersion:         tls.VersionTLS12,
+      // true ONLY for self-signed staging!
       InsecureSkipVerify: insecureSkipVerify,
   })
 
 Dockerfile.server (Multi-Stage)
+  # Stage 1: build with full Go toolchain
   FROM golang:1.26-alpine AS builder
+  # Copy go.mod first so Docker caches
+  # downloaded modules between code edits!
   COPY go.mod go.sum ./
   RUN go mod download
   COPY . .
+  # CGO_ENABLED=0 = zero C libc deps
+  # -ldflags="-s -w" = strip debug info
   RUN CGO_ENABLED=0 GOOS=linux go build \
       -ldflags="-s -w" -o /app/tunneld ./cmd/server && \
       CGO_ENABLED=0 GOOS=linux go build \
       -ldflags="-s -w" -o /app/tunnel-admin ./cmd/tunnel-admin
 
+  # Stage 2: tiny runtime image (~20 MB)
+  # No Go compiler, no source code inside!
   FROM alpine:3.21
   RUN apk add --no-cache ca-certificates tzdata wget && \
+      # Create locked-down non-root user
       adduser -D -H -u 10001 tunnel
   COPY --from=builder /app/tunneld /app/tunneld
   COPY --from=builder /app/tunnel-admin /app/tunnel-admin
   USER tunnel
+  # Docker polls /healthz automatically
   HEALTHCHECK CMD wget -qO- http://127.0.0.1:9090/healthz >/dev/null || exit 1
   ENTRYPOINT ["/app/tunneld"]
 
@@ -2740,19 +3077,696 @@ when a visitor opens your tunnel URL:
   Day 15: Prometheus scrapes /metrics/10s
   Day 14: StartCleaner -> EvictTunnel!
 
+
+========================================
+DAY 16: LIVE AZURE DEPLOY, CADDY DNS-01,
+RELEASES & REAL BUG FIXES
+========================================
+
+1. The Real-World Deployment Story
 ----------------------------------------
-Small Follow-Ups Left on `main` (5ed9c7d)
+By Day 15, all code lived on your
+laptop and GitHub. Day 16 is when it
+became a REAL public cloud service
+with a green HTTPS padlock!
+
+Our actual live journey had 4 chapters:
+
+  1. Create a cheap Azure Linux VM
+     using Azure for Students ($100
+     free credit, no credit card).
+  2. Test fast WITHOUT a domain using
+     nip.io over plain HTTP (:8080).
+  3. Plug in a real .xyz domain
+     (gppdev.xyz) + Cloudflare DNS-01
+     so Caddy fetches a real wildcard
+     SSL certificate (*.gppdev.xyz).
+  4. Ship prebuilt binaries via GitHub
+     Releases (v1.0.0) so friends run
+     one file — no Go install needed!
+
+Along the way we hit real production
+bugs and fixed every one of them.
+
+
+2. Visual Map of the Live Server
 ----------------------------------------
+  [ Any Visitor / Phone / Webhook ]
+    │ https://friend.gppdev.xyz
+    ▼
+  [ Cloudflare DNS (Grey Cloud OFF!) ]
+    │ Resolves * & @ -> 20.205.0.196
+    │ (Does NOT proxy traffic)
+    ▼
+  [ Azure NSG (Cloud Firewall) ]
+    │ Allows: 22 (SSH), 80, 443, 9000
+    │ Blocks: 5432, 9090, 9091
+    ▼
+  ┌──────────────────────────────────┐
+  │ Azure VM: tunnel-server          │
+  │ East Asia · B2ats_v2             │
+  │ Ubuntu 24.04 · 2 vCPU · 1 GiB    │
+  │ RAM + 2 GB SSD Swap · ~30 GB SSD │
+  │ Public IP: 20.205.0.196          │
+  ├──────────────────────────────────┤
+  │ Docker network: tunnel-net       │
+  │                                  │
+  │  ┌────────────────────────────┐  │
+  │  │ caddy (:80, :443)          │  │
+  │  │ Wildcard *.gppdev.xyz TLS  │  │
+  │  │ Let's Encrypt (DNS-01)     │  │
+  │  │ HTTP/1, HTTP/2 & HTTP/3    │  │
+  │  └─────────────┬──────────────┘  │
+  │                │ internal :8080  │
+  │                ▼                 │
+  │  ┌────────────────────────────┐  │
+  │  │ tunneld (Go server)        │  │
+  │  │ :9000 control (public)     │  │
+  │  │ :8080 HTTP proxy (private) │  │
+  │  │ 127.0.0.1:9090 admin/pprof │  │
+  │  └──────┬─────────────┬───────┘  │
+  │         │ :5432       │ /metrics │
+  │         ▼             ▼          │
+  │  ┌────────────┐ ┌─────────────┐  │
+  │  │ postgres   │ │ prometheus  │  │
+  │  │ 16-alpine  │ │ 127.0.0.1:  │  │
+  │  │ (pg_data)  │ │ 9091        │  │
+  │  └────────────┘ └─────────────┘  │
+  └──────────────────────────────────┘
+    ▲
+    │ Outbound TCP :9000 (Yamux)
+  [ Friend's Laptop: tunnel http 5173 ]
+    │ forwards to
+  [ Friend's Local App :5173 ]
+
+
+3. Key Terms & Real Gotchas (Easy Way)
+----------------------------------------
+Azure Regions & Student Policy
+  - Central India failed with:
+    RequestDisallowedByAzure
+    (Student accounts only allow a set
+    of regions).
+  - Southeast Asia failed with:
+    NotAvailableForSubscription
+    (B2ats_v2 sold out for Students).
+  - East Asia worked cleanly!
+    Size: Standard B2ats_v2
+    (2 vCPU, 1 GiB RAM, ~$0.0131/hr).
+
+Why 2 GB Swap Saved the Build
+  - 1 GiB RAM alone is tight when
+    compiling Go + Caddy inside Docker.
+  - Linux OOM Killer kills builds that
+    run out of RAM.
+  - A 2 GB /swapfile borrows spare room
+    from the free ~30 GB Azure OS disk.
+  - Slower than real RAM, but it keeps
+    the server alive instead of crash!
+  - Saved in /etc/fstab so it survives
+    reboots ("run once and forget").
+
+Azure NSG (Network Security Group)
+  - Think of NSG as Azure's front door
+    bouncer sitting OUTSIDE your VM.
+  - Even if Docker opens a port, traffic
+    is blocked unless an NSG Inbound
+    Rule allows that port.
+  - Ports needed live:
+      22   SSH (your remote terminal)
+      80   HTTP -> HTTPS redirect
+      443  HTTPS (Caddy wildcard TLS)
+      9000 Client tunnel connections
+
+What is nip.io? (Day 16 Smoke Test)
+  - A free magic DNS service for testing
+    before you own a real domain.
+  - demo.20.205.0.196.nip.io automatically
+    points to 20.205.0.196!
+  - Zero DNS setup, great for proving
+    the server works over HTTP :8080.
+
+Why Plain HTTP Broke a Real React App
+  - A simple Node "Hello" worked on
+    http://demo.20.205.0.196.nip.io:8080.
+  - A real React + Firebase + MediaPipe
+    app failed with:
+      • ERR_SSL_PROTOCOL_ERROR
+      • ERR_CONNECTION_RESET
+      • Cross-Origin-Opener-Policy warn
+  - Why? Modern web apps & browsers
+    demand HTTPS for camera, Firebase
+    auth, COOP headers, and assets.
+  - Fix: turn on Caddy wildcard HTTPS!
+
+Cloudflare DNS-01 & the Grey Cloud Rule
+  - Add gppdev.xyz to Cloudflare DNS.
+  - Create TWO "A" records:
+      @  -> 20.205.0.196
+      *  -> 20.205.0.196
+  - CRITICAL: set Proxy Status to
+    "DNS only" (GREY cloud, NOT orange).
+  - Why NOT orange?
+    Orange puts Cloudflare's proxy in
+    front of your VM, which breaks
+    direct TCP :9000 tunnel clients and
+    causes HTTPS mismatch / Error 521.
+  - Create a Cloudflare API token with
+    ONLY Zone -> DNS -> Edit permission
+    so Caddy can solve _acme-challenge
+    TXT records automatically.
+
+What Cloudflare Error 521 Means
+  - "Web server is down" (521) happened
+    when we opened https://gppdev.xyz:
+      1. Our Caddyfile listens for
+         *.gppdev.xyz (subdomains like
+         friend.gppdev.xyz), NOT the
+         bare root domain gppdev.xyz.
+      2. Orange cloud proxy was still ON
+         for those A records.
+  - Fix: switch @ and * to GREY cloud
+    and open https://friend.gppdev.xyz!
+
+Cross-Compiling & GitHub Releases
+  - In C/C++, building for Mac/Linux
+    from Windows is painful.
+  - In Go, you just change 2 env vars:
+      GOOS=linux  GOARCH=amd64
+      GOOS=darwin GOARCH=arm64
+  - Linker flags (-ldflags):
+      -s  strip symbol table (smaller)
+      -w  strip DWARF debug info
+      -X  inject Version string (v1.0.0)
+  - Published 6 standalone binaries +
+    SHA256SUMS.txt on GitHub Releases
+    tag v1.0.0. No Go needed for users!
+
+Windows SmartScreen / Mac Gatekeeper
+  - Unsigned open-source EXEs trigger
+    "Windows protected your PC".
+  - Users click:
+      More info -> Run anyway
+  - On Linux / macOS:
+      chmod +x tunnel-linux-amd64
+  - Verify integrity anytime with the
+    published SHA256SUMS.txt file.
+
+
+4. Exact Commands & Live Bug Fixes
+----------------------------------------
+A) Azure VM First-Time Setup (SSH)
+  # -i selects your private SSH key file
+  ssh -i tunnel-server_key.pem \
+      azureuser@20.205.0.196
+
+  # 1. Add 2 GB SSD swapfile
+  # Reserve a 2G file on the OS disk
+  sudo fallocate -l 2G /swapfile
+  # Owner read/write only (security rule)
+  sudo chmod 600 /swapfile
+  # Format file as Linux swap space
+  sudo mkswap /swapfile
+  # Turn swap ON right now
+  sudo swapon /swapfile
+  # Append to /etc/fstab so swap stays
+  # ON after reboots (`tee -a` = append)
+  echo '/swapfile none swap sw 0 0' | \
+    sudo tee -a /etc/fstab
+  # Print RAM + Swap in human units (MB/GB)
+  free -h
+
+  # 2. Update OS & install Docker
+  # Refresh package list + upgrade (-y=yes)
+  sudo apt update && sudo apt upgrade -y
+  # -f fail, -s silent, -S show err, -L follow
+  curl -fsSL https://get.docker.com | sh
+  # Add your user to docker group (no sudo!)
+  sudo usermod -aG docker $USER
+  # (log out & SSH back in so group
+  #  membership activates)
+
+B) Phase 1 — Quick Test with nip.io
+  # Download repo source onto the VM
+  git clone \
+    https://github.com/apoorvslst/go-ngrok.git
+  cd go-ngrok
+
+  # Create .env (TUNNEL_DOMAIN=20.205.0.196.nip.io)
+  # Add temporary docker-compose.override.yml
+  # exposing "8080:8080", then:
+  # -d = background (detached)
+  # --build = compile Go image first
+  docker compose up -d --build \
+    postgres tunneld prometheus
+
+  # Verified live!
+  # http://demo.20.205.0.196.nip.io:8080
+  # served laptop localhost:3000 HTML.
+
+C) Phase 2 — Real Wildcard HTTPS (Caddy)
+  # In .env:
+  #   TUNNEL_DOMAIN=gppdev.xyz
+  #   CLOUDFLARE_API_TOKEN=<your_token>
+  #   (keep POSTGRES_PASSWORD &
+  #    TUNNEL_ADMIN_TOKEN secret!)
+
+  # Delete temp HTTP :8080 override so
+  # Caddy owns all public traffic (:443)
+  rm docker-compose.override.yml
+  # Rebuild & start all 4 containers
+  docker compose up -d --build
+
+  What happened inside Docker:
+  - First `xcaddy build` with Cloudflare
+    DNS plugin took ~24 min (1490.5s)
+    on 1 GiB RAM + 2 GB SSD swap.
+    (Subsequent restarts are instant —
+    Docker caches the built image!)
+  - Caddy registered an ACME account,
+    added _acme-challenge.gppdev.xyz
+    TXT via Cloudflare DNS-01, verified,
+    deleted it, and saved the cert in
+    Docker volume `caddy_data:/data`.
+  - Log proof:
+    "certificate obtained successfully"
+    "identifier":"*.gppdev.xyz"
+    "protocols":["h1","h2","h3"]
+
+D) Real Bugs Found & Fixed on main
+  Bug 1 (commit 33386b1):
+    `go run ./cmd/client http 3000 ...`
+    ignored ALL flags and connected to
+    localhost:9000 as "apoorv"!
+    Cause: cmd/client/main.go still ran
+    old hardcoded Day 7 starter code.
+    Fix — cmd/client/main.go:
+
+      package main
+
+      import "github.com/apoorvslst/go-ngrok/cmd/client/cli"
+
+      // Entry point delegates EVERYTHING
+      // (flags, help text, subcommands) to
+      // our Cobra root command!
+      func main() {
+          cli.Execute()
+      }
+
+  Bug 2 (commit 94a6322):
+    Pressing Ctrl+C didn't exit client.
+    Cause: session.AcceptStream() stayed
+    blocked forever after ctx canceled.
+    Fix — cmd/client/cli/http.go:
+
+      // Child context scoped to 1 session
+      // (so normal disconnects also clean
+      //  up this watcher goroutine!).
+      sessionCtx, sessionCancel := context.WithCancel(ctx)
+      // Cancel watcher when session ends
+      defer sessionCancel()
+
+      go func() {
+          // Wait until Ctrl+C OR session
+          // returns & calls sessionCancel()
+          <-sessionCtx.Done()
+          // Closing BOTH unblocks a stuck
+          // AcceptStream() immediately!
+          _ = session.Close()
+          _ = conn.Close()
+      }()
+
+      client.ListenForServerStreamsWithHost(
+          session, localTarget, cfg.HostHeader)
+
+  Build Script (scripts/build_all.ps1):
+    Builds all 6 release artifacts into
+    gitignored `bin/`:
+      tunnel-windows-amd64.exe   (7.3 MB)
+      tunnel-linux-amd64         (7.1 MB)
+      tunnel-linux-arm64         (6.6 MB)
+      tunnel-darwin-arm64        (6.7 MB)
+      tunneld-linux-amd64       (13.9 MB)
+      tunneld-windows-amd64.exe (14.2 MB)
+    + bin/SHA256SUMS.txt
+
+  Release URL:
+    github.com/apoorvslst/go-ngrok/
+    releases/tag/v1.0.0
+
+
+5. Where Everything Lives Now
+----------------------------------------
+  Azure VM       : 20.205.0.196 (East Asia)
+  Public Domain  : *.gppdev.xyz (HTTPS)
+  Control Server : gppdev.xyz:9000 (TCP)
+  Containers     : postgres, tunneld,
+                   caddy, prometheus
+  Release Tag    : v1.0.0 (6 binaries)
+  Repo Branch    : main @ 94a6322
+  NOTE: Server TLS on :9000 is ready in
+  code, waiting for certs in ./certs/.
+  Until then, connect WITHOUT --tls.
+
+
+========================================
+USER MANUAL: HOW TO ACTUALLY USE
+GO-NGROK (COMPLETE PRACTICAL GUIDE)
+========================================
+
+A. The 3 Roles (Who Does What?)
+----------------------------------------
+  1. Server Owner (Admin — You):
+     Runs the Azure VM once (stays on
+     24/7). Creates API tokens for new
+     developers using `tunnel-admin`.
+
+  2. Developer (Client — You or Friend):
+     Runs a local app (e.g. :3000 or
+     Vite :5173). Downloads ONE `tunnel`
+     binary and connects with their
+     `tun_live_...` API token.
+
+  3. Visitor / Webhook (Anyone):
+     Installs NOTHING. Just opens:
+       https://<subdomain>.gppdev.xyz
+     in any browser, phone, or Stripe /
+     Razorpay webhook dashboard!
+
+
+B. Quick Start for Developers (4 Steps)
+----------------------------------------
+Step 1: Download the client binary
+  Open:
+    https://github.com/apoorvslst/
+    go-ngrok/releases/tag/v1.0.0
+
+  Pick your OS:
+    Windows  -> tunnel-windows-amd64.exe
+    Linux    -> tunnel-linux-amd64
+    Mac M1-4 -> tunnel-darwin-arm64
+    RPi/ARM  -> tunnel-linux-arm64
+
+  Linux/Mac only — make executable:
+    # +x grants "execute" permission
+    chmod +x tunnel-linux-amd64
+
+  Windows note:
+    If SmartScreen pops up, click
+    "More info" -> "Run anyway".
+
+Step 2: Save your API token (one time)
+  Ask the server admin for your key
+  (`tun_live_...`), then save it safely
+  in ~/.tunnel.yaml (0600 permissions):
+
+    ./tunnel config add-authtoken \
+      tun_live_YOUR_KEY
+
+  Verify (secret is masked automatically):
+    ./tunnel config show
+
+  (Optional: pass `--token` or set env
+   var `TUNNEL_TOKEN` instead.)
+
+Step 3: Start your local app first
+  Examples:
+    Node/Express  -> http://localhost:3000
+    React / Vite  -> http://localhost:5173
+    Next.js       -> http://localhost:3000
+    Django/Flask  -> http://localhost:8000
+
+  Quick test app if you only have Node:
+    # -e evaluates inline JS (no file!)
+    node -e "require('http').createServer\
+    ((q,r)=>r.end('<h1>Hi!</h1>'))\
+    .listen(3000)"
+
+Step 4: Open the public tunnel!
+  Windows PowerShell:
+    .\tunnel-windows-amd64.exe http 3000 `
+      --server gppdev.xyz:9000 `
+      --subdomain myapp
+
+  (Use 20.205.0.196:9000 if your DNS
+   hasn't finished propagating yet.)
+
+  For Vite / React dev servers (fixes
+  Vite "Blocked request" 403 error!):
+    .\tunnel-windows-amd64.exe http 5173 `
+      --server gppdev.xyz:9000 `
+      --subdomain myapp `
+      --host-header localhost:5173
+
+  (Tip: on current v1.0.0 Azure deploy,
+   do NOT pass --tls yet until certs
+   are mounted in ./certs/ on server.)
+
+Step 5: Inspect & replay traffic
+  Open in your browser:
+    http://localhost:4040
+
+  You can see the last 100 requests,
+  headers, bodies, status codes, and
+  click Replay to re-fire webhooks!
+
+Step 6: Stop cleanly
+  Press Ctrl+C in the tunnel terminal.
+  (The server keeps your subdomain
+   reserved during the 45s grace period
+   in case of brief Wi-Fi drops.)
+
+
+C. For Visitors & Webhook Testing
+----------------------------------------
+Browser / Mobile:
+  Open:
+    https://myapp.gppdev.xyz
+  (Always use a subdomain — never bare
+   https://gppdev.xyz!)
+
+Test a POST webhook with curl:
+  # -X HTTP verb, -H header, -d JSON body
+  curl -X POST \
+    https://myapp.gppdev.xyz/webhook \
+    -H "Content-Type: application/json" \
+    -d '{"event":"payment.paid"}'
+
+Watch it appear instantly in your app
+AND in http://localhost:4040!
+
+
+D. Config Precedence Pyramid
+----------------------------------------
+Highest priority wins (top -> bottom):
+
+  1. CLI Flags     (--server, --token)
+  2. Env Vars      (TUNNEL_SERVER, ...)
+  3. Config File   (~/.tunnel.yaml)
+  4. Defaults      (localhost:9000, etc.)
+
+Supported Client Env Variables:
+  TUNNEL_SERVER       control addr
+  TUNNEL_TOKEN        tun_live_... key
+  TUNNEL_SUBDOMAIN    subdomain name
+  TUNNEL_HOST_HEADER  Host rewrite
+  TUNNEL_INSPECTOR    inspector addr
+  TUNNEL_BASIC_AUT    (note code typo:
+                      missing final "H")
+
+Tips:
+  Set env vars once (or ~/.tunnel.yaml)
+  so next time you only type:
+    tunnel http 3000 --subdomain myapp
+
+
+E. Complete Client CLI Reference
+----------------------------------------
+Subcommands:
+  tunnel http <port>
+    Start tunnel to localhost:<port>.
+
+  tunnel config add-authtoken <token>
+    Save API key to ~/.tunnel.yaml
+    with strict 0600 permissions.
+
+  tunnel config show
+    Show config path, server & masked
+    token (safe for screen-sharing!).
+
+  tunnel version
+    Print build version & commit date.
+
+Global Flags (work on `tunnel http`):
+  -s, --server <addr>
+      Control server address.
+      Default: "localhost:9000"
+      Live:    "gppdev.xyz:9000"
+
+  -d, --subdomain <name>
+      Requested subdomain prefix.
+      Default: "gaurav" (change this!)
+
+  -t, --token <key>
+      API authentication token.
+      Default: "dev-secret-token"
+
+      --inspector <port>
+      Local web inspector port.
+      Default: 4040
+
+      --host-header <host>
+      Rewrite HTTP Host header sent to
+      local app (e.g. localhost:5173).
+      Default: "" (disabled)
+
+      --tls
+      Encrypt control link (:9000) with
+      TLS 1.2+. Default: false
+
+      --tls-insecure
+      Skip TLS cert check (staging or
+      self-signed certs only!).
+      Default: false
+
+
+F. Server Admin & Docker Ops Cheat Sheet
+----------------------------------------
+All admin commands run on the Azure VM
+inside ~/go-ngrok (never public HTTP!).
+
+1. Create a new developer API key:
+  # exec runs inside running container;
+  # sh -c expands $TUNNEL_POSTGRES_DSN
+  # INSIDE container (not your shell!)
+  docker compose exec tunneld sh -c \
+    '/app/tunnel-admin create-user \
+     --email friend@example.com \
+     --dsn "$TUNNEL_POSTGRES_DSN"'
+
+  Copy the printed `tun_live_...` key
+  immediately! Only its SHA-256 hash
+  is saved in Postgres.
+
+2. Revoke a leaked API key:
+  # --id = token row ID in Postgres
+  docker compose exec tunneld sh -c \
+    '/app/tunnel-admin revoke-token \
+     --id 1 \
+     --dsn "$TUNNEL_POSTGRES_DSN"'
+
+3. Check container health & status:
+  # Lists running/healthy/stopped status
+  docker compose ps
+
+4. View live logs:
+  # -f follows new lines live (Ctrl+C ok)
+  docker compose logs -f tunneld
+  docker compose logs -f caddy
+  docker compose logs -f postgres
+
+5. Restart or update after git pull:
+  # Pull new code, rebuild & swap cleanly
+  git pull origin main
+  docker compose up -d --build
+
+6. Stop all services safely:
+  # Stops containers; named volumes stay!
+  docker compose down
+  (Postgres data & Caddy SSL certs
+   stay safe inside Docker volumes!)
+
+7. View private admin & Prometheus from
+   your laptop (via SSH port-forward):
+  # -L localPort:targetHost:targetPort
+  # Opens encrypted tunnel to private
+  # 127.0.0.1 ports without exposing them!
+  ssh -i tunnel-server_key.pem \
+    -L 9090:127.0.0.1:9090 \
+    -L 9091:127.0.0.1:9091 \
+    azureuser@20.205.0.196
+
+  Then open on your laptop:
+    http://localhost:9090/healthz
+    http://localhost:9090/readyz
+    http://localhost:9090/metrics
+    http://localhost:9090/debug/pprof/
+    http://localhost:9091  (Prometheus)
+
+
+G. Troubleshooting Cheat Sheet
+----------------------------------------
+1. Cloudflare Error 521 ("Web server down")
+   • Check you opened a SUBDOMAIN like
+     https://friend.gppdev.xyz (not bare
+     https://gppdev.xyz).
+   • In Cloudflare DNS, switch `@` and
+     `*` A records to GREY cloud
+     ("DNS only", Proxy OFF).
+
+2. ERR_SSL_PROTOCOL_ERROR / COOP Warning
+   • Caused by opening plain HTTP (:8080)
+     instead of Caddy HTTPS (:443).
+   • Always use https://<name>.gppdev.xyz!
+
+3. 403 "Blocked request" in Vite / React
+   • Add: --host-header localhost:5173
+     (match your Vite dev port).
+
+4. 502 Bad Gateway
+   • Your local app on localhost:<port>
+     is not running or crashed.
+   • Check the port number matches!
+
+5. 429 Too Many Requests / 503 Busy
+   • Server rate limiter (429) or max
+     concurrent streams hit (503).
+   • Wait a second and retry.
+
+6. Auth error / client stops immediately
+   • Invalid or revoked `tun_live_...`
+     key, or subdomain owned by another
+     user! ErrPermanent stops retries.
+   • Check token or pick a unique -d.
+
+7. "connection refused" on :9000
+   • Check `--server gppdev.xyz:9000`
+     (default is localhost:9000!).
+   • Verify Azure NSG allows TCP 9000.
+
+8. Client hangs on Ctrl+C
+   • Upgrade to v1.0.0+ release binary
+     (fixed in commit 94a6322).
+
+9. "python is not recognized" (Windows)
+   • Use Node.js one-liner test server
+     instead of `python -m http.server`.
+
+10. Check RAM / Swap on Azure VM
+   • Run `free -h` over SSH. Should show
+     ~887Mi Mem + 2.0Gi Swap.
+
+
+----------------------------------------
+Small Follow-Ups Left on `main` (94a6322)
+----------------------------------------
+  • Enable TLS on control port :9000 by
+    mounting certs into ./certs/ and
+    setting TUNNEL_TLS_CERT / _KEY, then
+    clients pass --tls.
+  • Confirm Azure NSG closes port 8080
+    (keep only 22, 80, 443, 9000 open).
   • Wire dashboard.RecordRequest /
     IncActiveStreams / DecActiveStreams
     in forwarder so live CLI stats tick.
-  • Decide if --subdomain default in
-    cmd/client/cli/root.go should be ""
-    (random names) instead of "gaurav".
+  • Change --subdomain default in
+    cmd/client/cli/root.go from "gaurav"
+    to "" (random names) & fix typo
+    TUNNEL_BASIC_AUT -> TUNNEL_BASIC_AUTH.
   • Run `go test -race ./...` in Linux /
     Docker (Windows MinGW lacks 64-bit).
-  • Add DEPLOYMENT.md & root README.md,
-    then deploy via docker compose!
+  • Add DEPLOYMENT.md & root README.md
+    to the repo!
 
-  Created for Go-Ngrok (main @ 5ed9c7d).
+  Created for Go-Ngrok (main @ 94a6322).
 ========================================
