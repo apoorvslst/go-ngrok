@@ -6,6 +6,7 @@ func TestLoadClientConfig_PriorityCascade(t *testing.T) {
 	// 1. Env var overrides default when flag is left at default
 	t.Setenv("TUNNEL_SERVER", "vps.tunnel.dev:9000")
 	t.Setenv("TUNNEL_TOKEN", "tun_live_secret")
+	t.Setenv("TUNNEL_BASIC_AUTH", "drone:secretpass")
 
 	cfg := LoadClientConfig(DefaultServerAddr, DefaultAuthToken, 3000, "", "", "", DefaultInspector)
 
@@ -14,6 +15,9 @@ func TestLoadClientConfig_PriorityCascade(t *testing.T) {
 	}
 	if cfg.Token != "tun_live_secret" {
 		t.Errorf("expected env Token, got %q", cfg.Token)
+	}
+	if cfg.BasicAuth != "drone:secretpass" {
+		t.Errorf("expected env BasicAuth, got %q", cfg.BasicAuth)
 	}
 
 	// 2. Explicit CLI flag overrides env var

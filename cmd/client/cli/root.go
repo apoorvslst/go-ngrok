@@ -13,6 +13,7 @@ var (
 	token         string
 	inspectorPort int
 	hostHeader  string
+	basicAuth   string
 	useTLS      bool
 	tlsInsecure bool
 )
@@ -43,6 +44,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&token, "token", "t", "dev-secret-token", "Authentication token")
 	rootCmd.PersistentFlags().IntVar(&inspectorPort, "inspector", 4040, "Local inspector port")
 	rootCmd.PersistentFlags().StringVar(&hostHeader, "host-header", "", "Rewrite HTTP Host header for local app (e.g. localhost:5173)")
+	rootCmd.PersistentFlags().StringVar(&basicAuth, "basic-auth", "", "Protect public URL with HTTP Basic Auth (format: username:password)")
 	rootCmd.PersistentFlags().BoolVar(&useTLS, "tls", false, "Connect to tunnel server over TLS")
 	rootCmd.PersistentFlags().BoolVar(&tlsInsecure, "tls-insecure", false, "Skip TLS certificate verification (self-signed/staging only)")
 }

@@ -18,6 +18,15 @@ import (
 // auth, subdomain ownership, and session logging, blocking until ctx is cancelled.
 // When both tlsCert and tlsKey are provided, the listener is wrapped with TLS 1.2+.
 func StartListener(ctx context.Context, addr string, st store.Store, domainRoot string, reg *registry.Registry, tlsCert, tlsKey string) error {
+	return StartListenerWithGrace(ctx, addr, st, domainRoot, reg, tlsCert, tlsKey, 45*time.Second)
+}
+
+// StartListenerWithGrace starts the control server with a configurable subdomain
+// reservation hold duration (useful for 4G/5G drones dropping briefly behind terrain).
+func StartListenerWithGrace(ctx context.Context, addr string, st store.Store, domainRoot string, reg *registry.Registry, tlsCert, tlsKey string, gracePeriod time.Duration) error {
+	if gracePeriod <= 0 {
+		gracePeriod = 45 * time.Second
+	}
 	lc := net.ListenConfig{}
 	baseListener, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
@@ -31,7 +40,7 @@ func StartListener(ctx context.Context, addr string, st store.Store, domainRoot 
 	}
 	defer listener.Close()
 
-	slog.Info("control server listening", "addr", addr, "tls", tlsCert != "" && tlsKey != "")
+	slog.Info("control server listening", "addr", addr, "tls", tlsCert != "" && tlsKey != "", "grace_period", gracePeriod.String())
 
 	var wg sync.WaitGroup
 
@@ -59,14 +68,14 @@ func StartListener(ctx context.Context, addr string, st store.Store, domainRoot 
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			handleConnection(ctx, c, st, domainRoot, reg)
+			handleConnection(ctx, c, st, domainRoot, reg, gracePeriod)
 		}(conn)
 	}
 }
 
 // handleConnection performs handshake, elevates to Yamux, records session lifecycle,
 // and manages grace period on disconnect.
-func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domainRoot string, reg *registry.Registry) {
+func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domainRoot string, reg *registry.Registry, gracePeriod time.Duration) {
 	defer conn.Close()
 
 	remoteAddr := conn.RemoteAddr().String()
@@ -115,8 +124,9 @@ func handleConnection(ctx context.Context, conn net.Conn, st store.Store, domain
 		}()
 	}
 
-	// On disconnect: hold the reservation in grace period for 45s so the client can auto-reconnect
-	defer reg.MarkGracePeriod(hello.DesiredSubdomain, 45*time.Second)
+	// On disconnect: hold the reservation in grace period so the client can auto-reconnect
+	// without losing its URL (e.g. brief 4G/5G drops behind terrain).
+	defer reg.MarkGracePeriod(hello.DesiredSubdomain, gracePeriod)
 
 	// Gauge metric: +1 when a client laptop connects, and defer -1 when it disconnects.
 	metrics.ActiveTunnels.Inc()

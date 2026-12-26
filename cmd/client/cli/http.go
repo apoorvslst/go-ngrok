@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apoorvslst/go-ngrok/internal/client"
@@ -32,7 +33,10 @@ var httpCmd = &cobra.Command{
 
 		localTarget := fmt.Sprintf("localhost:%d", port)
 		inspectorAddr := fmt.Sprintf(":%d", inspectorPort)
-		cfg := config.LoadClientConfig(serverAddr, token, port, subdomain, hostHeader, "", inspectorAddr)
+		cfg := config.LoadClientConfig(serverAddr, token, port, subdomain, hostHeader, basicAuth, inspectorAddr)
+		if cfg.BasicAuth != "" && !strings.Contains(cfg.BasicAuth, ":") {
+			return fmt.Errorf("invalid --basic-auth value: expected format username:password")
+		}
 
 		config.SetupLogger(true)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -72,7 +76,7 @@ var httpCmd = &cobra.Command{
 			}
 			defer conn.Close()
 
-			authResp, err := client.PerformClientHandshake(conn, cfg.Token, cfg.Subdomain)
+			authResp, err := client.PerformClientHandshakeWithAuth(conn, cfg.Token, cfg.Subdomain, cfg.BasicAuth)
 			if err != nil {
 				return fmt.Errorf("handshake failed: %w", err)
 			}

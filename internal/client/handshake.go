@@ -11,6 +11,12 @@ import (
 
 // PerformClientHandshake initiates authentication with the tunnel server and retrieves the public URL.
 func PerformClientHandshake(conn net.Conn, token string, subdomain string) (*protocol.AuthResponseMessage, error) {
+	return PerformClientHandshakeWithAuth(conn, token, subdomain, "")
+}
+
+// PerformClientHandshakeWithAuth initiates authentication and optionally sets visitor
+// Basic Auth credentials ("username:password") on the public tunnel URL.
+func PerformClientHandshakeWithAuth(conn net.Conn, token string, subdomain string, basicAuth string) (*protocol.AuthResponseMessage, error) {
 	// 1. Strict 5-second deadline lagao (Read aur Write dono ke liye)
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	defer conn.SetDeadline(time.Time{}) // Function exit hone pe reset to normal
@@ -22,6 +28,7 @@ func PerformClientHandshake(conn net.Conn, token string, subdomain string) (*pro
 		DesiredSubdomain: subdomain,
 		ClientVersion:    "1.0.0",
 		OSPlatform:       runtime.GOOS, // Auto detects "windows", "linux", "darwin"
+		BasicAuth:        basicAuth,
 	}
 
 	// 3. Hello frame server ko send karo

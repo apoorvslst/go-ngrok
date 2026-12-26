@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +45,29 @@ func GetInspectorStorage() *inspector.RingBuffer {
 	inspectorMu.RLock()
 	defer inspectorMu.RUnlock()
 	return globalInspectorStorage
+}
+
+// isWebSocketUpgrade reports whether req is asking to switch from HTTP to a live
+// WebSocket pipe (e.g. drone GPS telemetry or Vite HMR).
+func isWebSocketUpgrade(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	hasUpgradeWS := false
+	for _, h := range req.Header["Upgrade"] {
+		if strings.EqualFold(strings.TrimSpace(h), "websocket") {
+			hasUpgradeWS = true
+			break
+		}
+	}
+	hasConnUpgrade := false
+	for _, h := range req.Header["Connection"] {
+		if strings.Contains(strings.ToLower(h), "upgrade") {
+			hasConnUpgrade = true
+			break
+		}
+	}
+	return hasUpgradeWS && hasConnUpgrade
 }
 
 // ForwardToLocal connects an incoming yamux stream to the local application.
@@ -75,6 +99,18 @@ func ForwardToLocal(stream net.Conn, localAddr string) {
 		bufReader := bufio.NewReader(stream)
 		req, err := http.ReadRequest(bufReader)
 		if err == nil {
+			// WebSocket upgrades (live GPS telemetry, HMR, chat) must switch to a
+			// raw two-way pipe immediately; running ReadResponse()+return would
+			// close the socket right after "101 Switching Protocols".
+			if isWebSocketUpgrade(req) {
+				if err := req.Write(localConn); err != nil {
+					slog.Error("failed to write websocket upgrade request to local app", "err", err)
+					return
+				}
+				rawBidirectionalCopy(stream, localConn, bufReader)
+				return
+			}
+
 			startTime := time.Now()
 
 			// Request capture karo (TeeReader + 1MB limit + MultiReader restoration)
@@ -99,6 +135,10 @@ func ForwardToLocal(stream net.Conn, localAddr string) {
 					record.DurationMs = time.Since(startTime).Milliseconds()
 				}
 				_ = resp.Write(stream)
+				// If the backend still upgraded to 101, keep both directions open.
+				if resp.StatusCode == http.StatusSwitchingProtocols {
+					rawBidirectionalCopyWithReaders(stream, localConn, bufReader, respReader)
+				}
 				return
 			}
 
@@ -124,6 +164,12 @@ func ForwardToLocal(stream net.Conn, localAddr string) {
 
 // rawBidirectionalCopy performs bidirectional streaming between yamux stream and local connection.
 func rawBidirectionalCopy(stream net.Conn, localConn net.Conn, streamReader io.Reader) {
+	rawBidirectionalCopyWithReaders(stream, localConn, streamReader, localConn)
+}
+
+// rawBidirectionalCopyWithReaders pipes both directions while draining any
+// bufio readers that may already hold early frames from either side.
+func rawBidirectionalCopyWithReaders(stream net.Conn, localConn net.Conn, streamReader io.Reader, localReader io.Reader) {
 	errChan := make(chan error, 2)
 
 	// Goroutine 1: Stream -> Local App (Visitor request aata hai)
@@ -134,7 +180,7 @@ func rawBidirectionalCopy(stream net.Conn, localConn net.Conn, streamReader io.R
 
 	// Goroutine 2: Local App -> Stream (App ka response wapas jaata hai)
 	go func() {
-		_, copyErr := io.Copy(stream, localConn)
+		_, copyErr := io.Copy(stream, localReader)
 		errChan <- copyErr
 	}()
 

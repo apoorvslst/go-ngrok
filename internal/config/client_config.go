@@ -51,7 +51,7 @@ func resolveValue(flagVal string,envKey string,fileVal string,defaultVal string)
 		LocalPort:  flagPort,
 		Subdomain:  resolveValue(flagSubdomain, "TUNNEL_SUBDOMAIN", "",""),
 		HostHeader: resolveValue(flagHostHeader, "TUNNEL_HOST_HEADER","", ""),
-		BasicAuth:  resolveValue(flagBasicAuth, "TUNNEL_BASIC_AUT","", ""),
+		BasicAuth:  resolveValue(flagBasicAuth, "TUNNEL_BASIC_AUTH","", ""),
 		Inspector:  resolveValue(flagInspector, "TUNNEL_INSPECTOR","", DefaultInspector),
 	}
  }
