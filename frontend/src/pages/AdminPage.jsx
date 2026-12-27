@@ -147,8 +147,12 @@ export default function AdminPage({ serverBase, onServerBaseChange }) {
             <button type="submit" className="btn btn-orange" disabled={loading}>
               {loading ? 'Connecting...' : status ? 'Refresh Admin Plane' : 'Connect Admin Plane ->'}
             </button>
-            {status && <span className="tag tag-green">CONNECTED ({status.domain_root})</span>}
-            {health && <span className="tag tag-green">/healthz OK</span>}
+            {status && (
+              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                Connected to <span className="code-inline">{status.domain_root}</span>
+                {health ? ' (healthy)' : ''}
+              </span>
+            )}
           </div>
         </form>
         {error && <div className="notice notice-red">{error}</div>}

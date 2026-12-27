@@ -180,8 +180,6 @@ export default function App() {
         <Navbar
           activeRoute={activeRoute}
           onNavigate={navigate}
-          localOnline={localOnline}
-          requestCount={requests.length}
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
         />

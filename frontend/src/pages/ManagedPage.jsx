@@ -63,7 +63,6 @@ export default function ManagedPage({ localBase, serverBase, modeState, onRefres
               <span className="code-inline">~/.tunnel.yaml</span> automatically.
             </p>
           </div>
-          <span className="tag tag-yellow">Admin Approval Gate</span>
         </div>
 
         <form onSubmit={handleRequestAccess}>

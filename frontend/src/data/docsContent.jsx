@@ -380,32 +380,32 @@ export const DOC_PAGES = {
               </thead>
               <tbody>
                 <tr>
-                  <td><span className="tag tag-yellow">401</span></td>
+                  <td><span className="code-inline">401</span></td>
                   <td>Missing or wrong Basic Auth login</td>
                   <td>Check the <span className="code-inline">user:pass</span> passed to <span className="code-inline">--basic-auth</span>.</td>
                 </tr>
                 <tr>
-                  <td><span className="tag tag-yellow">403</span></td>
+                  <td><span className="code-inline">403</span></td>
                   <td>Vite or Next.js rejected the public Host header</td>
                   <td>Add <span className="code-inline">--host-header localhost:&lt;port&gt;</span>.</td>
                 </tr>
                 <tr>
-                  <td><span className="tag tag-yellow">404</span></td>
+                  <td><span className="code-inline">404</span></td>
                   <td>Subdomain is not connected</td>
                   <td>Check that your CLI is running and verify the subdomain name.</td>
                 </tr>
                 <tr>
-                  <td><span className="tag tag-yellow">429</span></td>
+                  <td><span className="code-inline">429</span></td>
                   <td>Too many requests per second</td>
                   <td>Slow down requests or wait for the <span className="code-inline">Retry-After</span> window.</td>
                 </tr>
                 <tr>
-                  <td><span className="tag tag-red">502</span></td>
+                  <td><span className="code-inline">502</span></td>
                   <td>Local app is not running on the target port</td>
                   <td>Start your local server on that port (e.g. port 3000).</td>
                 </tr>
                 <tr>
-                  <td><span className="tag tag-red">503</span></td>
+                  <td><span className="code-inline">503</span></td>
                   <td>Tunnel busy or reconnecting during 45s grace window</td>
                   <td>Retry in a few seconds once the tunnel stabilizes.</td>
                 </tr>

@@ -11,8 +11,6 @@ const WORKBENCH_ITEMS = [
 export default function Navbar({
   activeRoute,
   onNavigate,
-  localOnline,
-  requestCount,
   open,
   onClose,
 }) {
@@ -77,21 +75,11 @@ export default function Navbar({
                   onClick={() => handleSelect(item.id)}
                 >
                   <span>{item.label}</span>
-                  {item.id === 'tool:inspector' && requestCount > 0 && (
-                    <span className="nav-badge">{requestCount}</span>
-                  )}
                 </button>
               ))}
             </div>
           </>
         )}
-
-        <div className="sidebar-footer">
-          <div className="agent-status">
-            <span className={`status-dot ${localOnline ? 'on' : ''}`} />
-            <span>{localOnline ? 'Local Agent Online' : 'Local Agent Offline'}</span>
-          </div>
-        </div>
       </aside>
     </>
   );

@@ -51,7 +51,6 @@ export default function SelfHostedPage({ localBase, modeState, onRefreshMode }) 
               <span className="code-inline">tunneld</span> runs on your own machine and your API key appears right below.
             </p>
           </div>
-          <span className="tag tag-orange">Default Mode</span>
         </div>
 
         <form onSubmit={handleProvision}>
