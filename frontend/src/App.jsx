@@ -12,7 +12,7 @@ import AdminPage from './pages/AdminPage.jsx';
 export default function App() {
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem('gorok_theme') || 'light';
+      return localStorage.getItem('gorok_theme') === 'dark' ? 'dark' : 'light';
     } catch {
       return 'light';
     }
