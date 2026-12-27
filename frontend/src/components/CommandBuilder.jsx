@@ -26,6 +26,12 @@ const CHEATSHEET_TABS = [
     title: 'Full containerized deployment (Edge Server + Postgres + Wildcard HTTPS + Prometheus)',
     code: `# Configure .env from .env.example, then launch the stack:\ndocker compose up -d --build`,
   },
+  {
+    id: 'rpi',
+    label: '5. Raspberry Pi',
+    title: 'Cross-compile and run on Raspberry Pi (64-bit ARM64)',
+    code: `# 1. Build ARM64 binary on your laptop and copy to the Pi\n$ GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o tunnel-linux-arm64 ./cmd/client\n$ scp tunnel-linux-arm64 pi@raspberrypi.local:~/tunnel\n\n# 2. On the Raspberry Pi (SSH)\n$ chmod +x ~/tunnel && sudo mv ~/tunnel /usr/local/bin/tunnel\n$ tunnel config add-authtoken tun_live_your_token_here\n$ tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls`,
+  },
 ];
 
 export default function CommandBuilder({ mode, modeState }) {

@@ -61,7 +61,8 @@ export const DOC_PAGES = {
               payloads, replay webhooks with one click, and copy requests as <span className="code-inline">curl</span>.
             </li>
             <li>
-              <strong>Single Binary:</strong> Compiled in Go with zero runtime dependencies for Windows, Linux, and macOS.
+              <strong>Single Binary:</strong> Compiled in Go with zero runtime dependencies for Windows, Linux, macOS,
+              and Raspberry Pi (ARM64 / ARMv7).
             </li>
           </ul>
         ),
@@ -94,6 +95,10 @@ export const DOC_PAGES = {
                 <tr>
                   <td><strong>Private Team Tunnels</strong></td>
                   <td>Deploy one shared edge server on your own VPS and issue revocable API keys to teammates.</td>
+                </tr>
+                <tr>
+                  <td><strong>Raspberry Pi &amp; Home Lab</strong></td>
+                  <td>Access a web app, sensor dashboard, or Home Assistant running on a Raspberry Pi behind home Wi-Fi without opening router ports.</td>
                 </tr>
               </tbody>
             </table>
@@ -189,6 +194,53 @@ export const DOC_PAGES = {
               view live requests, edit headers or JSON bodies, re-send webhooks to your local port, or test with
               built-in Stripe, Razorpay, and GitHub webhook templates.
             </p>
+          </>
+        ),
+      },
+      {
+        id: 'raspberry-pi',
+        heading: 'Running on a Raspberry Pi',
+        content: (
+          <>
+            <p className="doc-p">
+              GoRoK compiles to a small static binary (~7 MB) that uses very little RAM and runs well on Raspberry Pi
+              boards (Pi 3, Pi 4, Pi 5, and Pi Zero 2 W). No Go installation is required on the Pi itself.
+            </p>
+
+            <h3 className="doc-h3">1. Check Your Pi Architecture</h3>
+            <p className="doc-p">
+              Run <span className="code-inline">uname -m</span> on the Raspberry Pi:
+            </p>
+            <ul className="doc-ul">
+              <li><span className="code-inline">aarch64</span> (64-bit Raspberry Pi OS - most Pi 3/4/5 boards): use <span className="code-inline">linux/arm64</span>.</li>
+              <li><span className="code-inline">armv7l</span> (32-bit Raspberry Pi OS): use <span className="code-inline">linux/arm</span> with <span className="code-inline">GOARM=7</span>.</li>
+            </ul>
+
+            <h3 className="doc-h3">2. Build &amp; Copy Binary to the Pi</h3>
+            <CodeBlock
+              label="build-for-raspberry-pi"
+              code={`# For 64-bit Raspberry Pi OS (aarch64)\n$ GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o tunnel-linux-arm64 ./cmd/client\n$ scp tunnel-linux-arm64 pi@raspberrypi.local:~/tunnel\n\n# For older 32-bit Raspberry Pi OS (armv7l)\n$ GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o tunnel-linux-armv7 ./cmd/client\n$ scp tunnel-linux-armv7 pi@raspberrypi.local:~/tunnel`}
+            />
+
+            <h3 className="doc-h3">3. Install &amp; Start the Tunnel on the Pi</h3>
+            <CodeBlock
+              label="raspberry-pi-ssh"
+              code={`$ chmod +x ~/tunnel\n$ sudo mv ~/tunnel /usr/local/bin/tunnel\n$ tunnel config add-authtoken tun_live_your_token_here\n$ tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls`}
+            />
+
+            <h3 className="doc-h3">4. Keep It Running 24/7 After Reboot (systemd)</h3>
+            <p className="doc-p">
+              To start GoRoK automatically whenever the Raspberry Pi boots and recover from home Wi-Fi drops, create
+              a simple systemd service at <span className="code-inline">/etc/systemd/system/gorok.service</span>:
+            </p>
+            <CodeBlock
+              label="/etc/systemd/system/gorok.service"
+              code={`[Unit]\nDescription=GoRoK Reverse Tunnel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=pi\nExecStart=/usr/local/bin/tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target`}
+            />
+            <CodeBlock
+              label="enable-service"
+              code={`$ sudo systemctl daemon-reload\n$ sudo systemctl enable --now gorok\n$ sudo systemctl status gorok`}
+            />
           </>
         ),
       },
