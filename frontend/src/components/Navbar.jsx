@@ -8,12 +8,7 @@ const WORKBENCH_ITEMS = [
   { id: 'tool:admin', label: 'Admin Console' },
 ];
 
-export default function Navbar({
-  activeRoute,
-  onNavigate,
-  open,
-  onClose,
-}) {
+export default function Navbar({ activeRoute, onNavigate, open, onClose }) {
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
 
@@ -33,6 +28,15 @@ export default function Navbar({
     <>
       <div className={`sidebar-backdrop ${open ? 'open' : ''}`} onClick={onClose} />
       <aside className={`sidebar ${open ? 'open' : ''}`}>
+        <button
+          type="button"
+          className="sidebar-brand"
+          onClick={() => handleSelect('doc:introduction')}
+        >
+          <span className="brand-mark">G</span>
+          <span>GOROK</span>
+        </button>
+
         <input
           type="search"
           className="sidebar-search"
@@ -55,7 +59,7 @@ export default function Navbar({
                     className={`nav-link-item ${activeRoute === route ? 'active' : ''}`}
                     onClick={() => handleSelect(route)}
                   >
-                    <span>{item.title}</span>
+                    {item.title}
                   </button>
                 );
               })}
@@ -74,7 +78,7 @@ export default function Navbar({
                   className={`nav-link-item ${activeRoute === item.id ? 'active' : ''}`}
                   onClick={() => handleSelect(item.id)}
                 >
-                  <span>{item.label}</span>
+                  {item.label}
                 </button>
               ))}
             </div>

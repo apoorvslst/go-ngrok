@@ -192,7 +192,6 @@ export default function InspectorPage({ localBase, requests, localOnline, onRefr
     <div>
       <div className="page-header">
         <div>
-          <div className="section-kicker">Local Traffic Workbench</div>
           <h1 className="section-heading">Traffic Inspector &amp; Webhook Relay</h1>
           <p className="section-sub">
             Inspect captured HTTP payloads (1MB bounded capture), fire simulated webhooks directly to your local port,
@@ -377,7 +376,7 @@ export default function InspectorPage({ localBase, requests, localOnline, onRefr
                       onClick={() => setSelected(req)}
                       style={{
                         cursor: 'pointer',
-                        background: selected?.id === req.id ? 'var(--accent-soft)' : undefined,
+                        background: selected?.id === req.id ? 'var(--surface-hover)' : undefined,
                       }}
                     >
                       <td>{new Date(req.timestamp).toLocaleTimeString()}</td>

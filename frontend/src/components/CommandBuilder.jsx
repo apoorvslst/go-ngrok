@@ -61,10 +61,9 @@ export default function CommandBuilder({ mode, modeState }) {
     <div>
       <div className="page-header">
         <div>
-          <div className="section-kicker">CLI Workspace</div>
-          <h2 className="section-heading">Build &amp; Copy Your Tunnel Command</h2>
+          <h1 className="section-heading">CLI Command Builder</h1>
           <p className="section-sub">
-            Generate an exact CLI invocation for your local port in{' '}
+            Generate an exact CLI command for your local port in{' '}
             <span className="code-inline">{mode === 'managed' ? 'Our Servers' : 'Self-Hosted'}</span> mode.
           </p>
         </div>

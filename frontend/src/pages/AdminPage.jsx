@@ -116,8 +116,7 @@ export default function AdminPage({ serverBase, onServerBaseChange }) {
     <div>
       <div className="page-header">
         <div>
-          <div className="section-kicker">Server Operator Plane</div>
-          <h1 className="section-heading">Operator Console &amp; Telemetry</h1>
+          <h1 className="section-heading">Admin Console</h1>
           <p className="section-sub">
             Approve users requesting access to Managed Servers, monitor active tunnels, inspect Prometheus telemetry,
             and manage SHA-256 API keys.

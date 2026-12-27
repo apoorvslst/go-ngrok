@@ -88,101 +88,58 @@ export default function App() {
   const isToolRoute = activeRoute.startsWith('tool:');
 
   return (
-    <div>
-      <header className="top-header">
-        <div className="header-left">
-          <button
-            type="button"
-            className="header-util-btn menu-toggle-btn"
-            onClick={() => setSidebarOpen((v) => !v)}
-          >
-            Menu
-          </button>
+    <div className="app-layout">
+      <Navbar
+        activeRoute={activeRoute}
+        onNavigate={navigate}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+      />
 
-          <button type="button" className="brand-btn" onClick={() => navigate('doc:introduction')}>
-            <span className="brand-mark">G</span>
-            <span>GOROK</span>
-          </button>
-
-          <nav className="header-nav" aria-label="Main navigation">
+      <div className="main-column">
+        <div className="utility-bar">
+          <div className="utility-left">
             <button
               type="button"
-              className={`header-nav-btn ${activeRoute === 'doc:introduction' ? 'active' : ''}`}
-              onClick={() => navigate('doc:introduction')}
+              className="util-btn menu-toggle-btn"
+              onClick={() => setSidebarOpen((v) => !v)}
             >
-              Docs
-            </button>
-            <button
-              type="button"
-              className={`header-nav-btn ${activeRoute === 'doc:how-to-use' ? 'active' : ''}`}
-              onClick={() => navigate('doc:how-to-use')}
-            >
-              How to Use
-            </button>
-            <button
-              type="button"
-              className={`header-nav-btn ${activeRoute === 'doc:architecture' ? 'active' : ''}`}
-              onClick={() => navigate('doc:architecture')}
-            >
-              Architecture
-            </button>
-            <button
-              type="button"
-              className={`header-nav-btn ${activeRoute === 'tool:setup' ? 'active' : ''}`}
-              onClick={() => navigate('tool:setup')}
-            >
-              Setup
-            </button>
-            <button
-              type="button"
-              className={`header-nav-btn ${activeRoute === 'tool:inspector' ? 'active' : ''}`}
-              onClick={() => navigate('tool:inspector')}
-            >
-              Inspector
-            </button>
-          </nav>
-        </div>
-
-        <div className="header-right">
-          <div className="mode-toggle" title="Default: Self-Hosted. Switch right for Our Servers.">
-            <button
-              type="button"
-              className={mode === 'self_hosted' ? 'active' : ''}
-              onClick={() => handleSwitchMode('self_hosted')}
-            >
-              Self-Hosted
-            </button>
-            <button
-              type="button"
-              className={mode === 'managed' ? 'active' : ''}
-              onClick={() => handleSwitchMode('managed')}
-            >
-              Our Servers
+              Menu
             </button>
           </div>
 
-          <button type="button" className="header-util-btn" onClick={toggleTheme}>
-            {theme === 'light' ? 'Dark' : 'Light'}
-          </button>
+          <div className="utility-right">
+            <div className="mode-toggle" title="Default: Self-Hosted. Switch right for Our Servers.">
+              <button
+                type="button"
+                className={mode === 'self_hosted' ? 'active' : ''}
+                onClick={() => handleSwitchMode('self_hosted')}
+              >
+                Self-Hosted
+              </button>
+              <button
+                type="button"
+                className={mode === 'managed' ? 'active' : ''}
+                onClick={() => handleSwitchMode('managed')}
+              >
+                Our Servers
+              </button>
+            </div>
 
-          <a
-            className="header-util-btn"
-            href="https://github.com/apoorvslst/go-ngrok"
-            target="_blank"
-            rel="noreferrer"
-          >
-            GitHub
-          </a>
+            <button type="button" className="util-btn" onClick={toggleTheme}>
+              {theme === 'light' ? 'Dark' : 'Light'}
+            </button>
+
+            <a
+              className="util-btn"
+              href="https://github.com/apoorvslst/go-ngrok"
+              target="_blank"
+              rel="noreferrer"
+            >
+              GitHub
+            </a>
+          </div>
         </div>
-      </header>
-
-      <div className="docs-shell">
-        <Navbar
-          activeRoute={activeRoute}
-          onNavigate={navigate}
-          open={sidebarOpen}
-          onClose={() => setSidebarOpen(false)}
-        />
 
         <div className="content-wrap">
           <main className={`main-content ${isToolRoute ? 'wide' : ''}`}>
@@ -194,9 +151,6 @@ export default function App() {
               <div>
                 <div className="page-header">
                   <div>
-                    <div className="section-kicker">
-                      {mode === 'managed' ? 'Our Servers Mode' : 'Self-Hosted Mode (Default)'}
-                    </div>
                     <h1 className="section-heading">
                       {mode === 'managed' ? 'Request Access to Our Servers' : 'Set Up Your Own Server'}
                     </h1>
@@ -255,20 +209,6 @@ export default function App() {
                   </li>
                 ))}
               </ul>
-              <hr className="toc-divider" />
-              <div className="toc-title">Tools</div>
-              <button type="button" className="toc-action" onClick={() => navigate('tool:setup')}>
-                Tunnel Setup
-              </button>
-              <button type="button" className="toc-action" onClick={() => navigate('tool:commands')}>
-                CLI Builder
-              </button>
-              <button type="button" className="toc-action" onClick={() => navigate('tool:inspector')}>
-                Inspector &amp; Relay
-              </button>
-              <button type="button" className="toc-action" onClick={toggleTheme}>
-                Switch to {theme === 'light' ? 'Dark' : 'Light'} Mode
-              </button>
             </aside>
           )}
         </div>
