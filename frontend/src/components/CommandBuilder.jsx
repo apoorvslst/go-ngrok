@@ -27,10 +27,10 @@ const CHEATSHEET_TABS = [
     code: `# Configure .env from .env.example, then launch the stack:\ndocker compose up -d --build`,
   },
   {
-    id: 'rpi',
-    label: '5. Raspberry Pi',
-    title: 'Cross-compile and run on Raspberry Pi (64-bit ARM64)',
-    code: `# 1. Build ARM64 binary on your laptop and copy to the Pi\n$ GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o tunnel-linux-arm64 ./cmd/client\n$ scp tunnel-linux-arm64 pi@raspberrypi.local:~/tunnel\n\n# 2. On the Raspberry Pi (SSH)\n$ chmod +x ~/tunnel && sudo mv ~/tunnel /usr/local/bin/tunnel\n$ tunnel config add-authtoken tun_live_your_token_here\n$ tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls`,
+    id: 'download',
+    label: '5. Download Binary',
+    title: 'Download pre-built binaries from GitHub Releases (Linux x64/ARM64, macOS, Windows)',
+    code: `# Linux / macOS / Raspberry Pi (set BINARY to tunnel-linux-amd64, tunnel-linux-arm64, or tunnel-darwin-arm64)\n$ BINARY="tunnel-linux-arm64"\n$ curl -fLO "https://github.com/apoorvslst/go-ngrok/releases/latest/download/$BINARY"\n$ chmod +x "$BINARY" && sudo mv "$BINARY" /usr/local/bin/tunnel\n\n# Windows (PowerShell)\n$ Invoke-WebRequest -Uri "https://github.com/apoorvslst/go-ngrok/releases/latest/download/tunnel-windows-amd64.exe" -OutFile "tunnel.exe"`,
   },
 ];
 

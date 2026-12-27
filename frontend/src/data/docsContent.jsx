@@ -61,8 +61,8 @@ export const DOC_PAGES = {
               payloads, replay webhooks with one click, and copy requests as <span className="code-inline">curl</span>.
             </li>
             <li>
-              <strong>Single Binary:</strong> Compiled in Go with zero runtime dependencies for Windows, Linux, macOS,
-              and Raspberry Pi (ARM64 / ARMv7).
+              <strong>Single Binary:</strong> Pre-built binaries available on GitHub Releases for Windows, Linux (x64
+              &amp; ARM64 / Raspberry Pi), and macOS with zero runtime dependencies.
             </li>
           </ul>
         ),
@@ -113,6 +113,80 @@ export const DOC_PAGES = {
     lead:
       'GoRoK supports two ways to connect: Self-Hosted on your own cloud (default) or Our Servers (admin-approved). Both use the exact same CLI commands.',
     sections: [
+      {
+        id: 'install',
+        heading: 'Download & Install (All Platforms)',
+        content: (
+          <>
+            <p className="doc-p">
+              Download the pre-built binary for your operating system from{' '}
+              <a
+                href="https://github.com/apoorvslst/go-ngrok/releases/latest"
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub Releases
+              </a>
+              . No Go installation or extra runtime is required.
+            </p>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Platform</th>
+                    <th>Client Binary</th>
+                    <th>Server Binary</th>
+                    <th>Works On</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Linux (ARM64)</strong></td>
+                    <td><span className="code-inline">tunnel-linux-arm64</span></td>
+                    <td>Build from source</td>
+                    <td>Raspberry Pi 3/4/5 (64-bit OS), ARM64 servers</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Linux (x64)</strong></td>
+                    <td><span className="code-inline">tunnel-linux-amd64</span></td>
+                    <td><span className="code-inline">tunneld-linux-amd64</span></td>
+                    <td>Ubuntu, Debian, WSL, Cloud VMs</td>
+                  </tr>
+                  <tr>
+                    <td><strong>macOS (Apple Silicon)</strong></td>
+                    <td><span className="code-inline">tunnel-darwin-arm64</span></td>
+                    <td>Build from source</td>
+                    <td>Mac M1 / M2 / M3 / M4</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Windows (x64)</strong></td>
+                    <td><span className="code-inline">tunnel-windows-amd64.exe</span></td>
+                    <td><span className="code-inline">tunneld-windows-amd64.exe</span></td>
+                    <td>Windows 10 / 11</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <CodeBlock
+              label="install-linux-macos-pi"
+              code={`# Replace BINARY with: tunnel-linux-arm64 (Raspberry Pi), tunnel-linux-amd64, or tunnel-darwin-arm64\n$ BINARY="tunnel-linux-arm64"\n$ curl -fLO "https://github.com/apoorvslst/go-ngrok/releases/latest/download/$BINARY"\n$ chmod +x "$BINARY" && sudo mv "$BINARY" /usr/local/bin/tunnel\n$ tunnel version`}
+            />
+
+            <CodeBlock
+              label="install-windows-powershell"
+              code={`$ Invoke-WebRequest -Uri "https://github.com/apoorvslst/go-ngrok/releases/latest/download/tunnel-windows-amd64.exe" -OutFile "tunnel.exe"\n$ .\\tunnel.exe version`}
+            />
+
+            <p className="doc-p">
+              Each release also includes <span className="code-inline">SHA256SUMS.txt</span> to verify file
+              integrity. If you are on an older 32-bit device (for example <span className="code-inline">armv7l</span>{' '}
+              from <span className="code-inline">uname -m</span>) or Intel Mac, build from source with{' '}
+              <span className="code-inline">go build -o tunnel ./cmd/client</span>.
+            </p>
+          </>
+        ),
+      },
       {
         id: 'flow-self-hosted',
         heading: 'Flow 1: Self-Hosted Mode (Default)',
@@ -198,44 +272,18 @@ export const DOC_PAGES = {
         ),
       },
       {
-        id: 'raspberry-pi',
-        heading: 'Running on a Raspberry Pi',
+        id: 'background-service',
+        heading: 'Running 24/7 in the Background (Linux / Raspberry Pi)',
         content: (
           <>
             <p className="doc-p">
-              GoRoK compiles to a small static binary (~7 MB) that uses very little RAM and runs well on Raspberry Pi
-              boards (Pi 3, Pi 4, Pi 5, and Pi Zero 2 W). No Go installation is required on the Pi itself.
-            </p>
-
-            <h3 className="doc-h3">1. Check Your Pi Architecture</h3>
-            <p className="doc-p">
-              Run <span className="code-inline">uname -m</span> on the Raspberry Pi:
-            </p>
-            <ul className="doc-ul">
-              <li><span className="code-inline">aarch64</span> (64-bit Raspberry Pi OS - most Pi 3/4/5 boards): use <span className="code-inline">linux/arm64</span>.</li>
-              <li><span className="code-inline">armv7l</span> (32-bit Raspberry Pi OS): use <span className="code-inline">linux/arm</span> with <span className="code-inline">GOARM=7</span>.</li>
-            </ul>
-
-            <h3 className="doc-h3">2. Build &amp; Copy Binary to the Pi</h3>
-            <CodeBlock
-              label="build-for-raspberry-pi"
-              code={`# For 64-bit Raspberry Pi OS (aarch64)\n$ GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o tunnel-linux-arm64 ./cmd/client\n$ scp tunnel-linux-arm64 pi@raspberrypi.local:~/tunnel\n\n# For older 32-bit Raspberry Pi OS (armv7l)\n$ GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o tunnel-linux-armv7 ./cmd/client\n$ scp tunnel-linux-armv7 pi@raspberrypi.local:~/tunnel`}
-            />
-
-            <h3 className="doc-h3">3. Install &amp; Start the Tunnel on the Pi</h3>
-            <CodeBlock
-              label="raspberry-pi-ssh"
-              code={`$ chmod +x ~/tunnel\n$ sudo mv ~/tunnel /usr/local/bin/tunnel\n$ tunnel config add-authtoken tun_live_your_token_here\n$ tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls`}
-            />
-
-            <h3 className="doc-h3">4. Keep It Running 24/7 After Reboot (systemd)</h3>
-            <p className="doc-p">
-              To start GoRoK automatically whenever the Raspberry Pi boots and recover from home Wi-Fi drops, create
-              a simple systemd service at <span className="code-inline">/etc/systemd/system/gorok.service</span>:
+              On a headless Linux server or Raspberry Pi, create a <span className="code-inline">systemd</span> service
+              so your tunnel starts automatically on boot and recovers if Wi-Fi drops. Replace{' '}
+              <span className="code-inline">User</span>, port, subdomain, and server address with your own values:
             </p>
             <CodeBlock
               label="/etc/systemd/system/gorok.service"
-              code={`[Unit]\nDescription=GoRoK Reverse Tunnel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=pi\nExecStart=/usr/local/bin/tunnel http 8080 --subdomain my-pi --server your-server:9000 --tls\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target`}
+              code={`[Unit]\nDescription=GoRoK Reverse Tunnel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=pi\nExecStart=/usr/local/bin/tunnel http 8080 --subdomain my-device --server your-server:9000 --tls\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target`}
             />
             <CodeBlock
               label="enable-service"
