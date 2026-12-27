@@ -67,21 +67,21 @@ func NewAdminServer(addr string, reg *registry.Registry, adminToken string) *htt
 func NewAdminServerWithStore(addr string, reg *registry.Registry, st store.Store, domainRoot, adminToken string) *http.Server {
 	mux := http.NewServeMux() // Private, isolated URL router just for :9090
 
-	// 1. Prometheus scrape endpoint
-	mux.Handle("/metrics", promhttp.Handler())
+	// 1. Prometheus scrape endpoint (CORS-enabled so web admin dashboards can inspect live metrics)
+	mux.Handle("/metrics", withAdminCORS(promhttp.Handler()))
 
 	// 2. Liveness probe: returns 200 OK if the server process is running
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/healthz", withAdminCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "ok",
 			"time":   time.Now().UTC().Format(time.RFC3339),
 		})
-	})
+	})))
 
 	// 3. Readiness probe: returns 200 OK once the tunnel registry is initialized
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/readyz", withAdminCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if reg == nil {
 			http.Error(w, `{"status":"not ready"}`, http.StatusServiceUnavailable)
 			return
@@ -92,7 +92,7 @@ func NewAdminServerWithStore(addr string, reg *registry.Registry, st store.Store
 			"status":         "ready",
 			"active_tunnels": reg.ActiveCount(),
 		})
-	})
+	})))
 
 	// 4. Token-protected pprof endpoints for live RAM / CPU / goroutine inspection
 	pprofMux := http.NewServeMux()

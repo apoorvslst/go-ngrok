@@ -238,3 +238,52 @@ func TestInspectorServer_DualMode_SelfHostedProvisionAndModeToggle(t *testing.T)
 		t.Fatalf("expected mode managed after toggle, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestInspectorServer_RelayWebhook(t *testing.T) {
+	var gotPath, gotEvent, gotBody string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotEvent = r.Header.Get("X-Webhook-Source")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"received":true}`))
+	}))
+	defer backend.Close()
+
+	storage := NewRingBuffer(10)
+	srv := NewServer(":0", storage, backend.URL)
+	h := srv.Handler()
+
+	payload := `{"method":"POST","path":"/webhooks/stripe","headers":{"Content-Type":"application/json","X-Webhook-Source":"stripe-test"},"body":"{\"id\":\"evt_123\"}"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/relay-webhook", strings.NewReader(payload))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var out struct {
+		Status       string `json:"status"`
+		StatusCode   int    `json:"status_code"`
+		ResponseBody string `json:"response_body"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode relay response: %v", err)
+	}
+	if out.Status != "ok" || out.StatusCode != http.StatusAccepted {
+		t.Fatalf("unexpected relay output: %+v", out)
+	}
+	if out.ResponseBody != `{"received":true}` {
+		t.Fatalf("unexpected response body: %q", out.ResponseBody)
+	}
+	if gotPath != "/webhooks/stripe" || gotEvent != "stripe-test" || gotBody != `{"id":"evt_123"}` {
+		t.Fatalf("backend mismatch: path=%q header=%q body=%q", gotPath, gotEvent, gotBody)
+	}
+
+	records := storage.GetAll()
+	if len(records) != 1 || records[0].StatusCode != http.StatusAccepted || records[0].ResponseBody != `{"received":true}` {
+		t.Fatalf("expected captured record in RingBuffer, got %+v", records)
+	}
+}

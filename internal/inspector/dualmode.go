@@ -294,4 +294,78 @@ func (s *Server) registerDualModeRoutes(mux *http.ServeMux) {
 			"domain_root": statusResp.DomainRoot,
 		})
 	})
+
+	// 5. POST /api/relay-webhook: Interactive Webhook Relay & Modify-Replay tool.
+	// Fires a custom or preset webhook payload directly to the local app, captures it
+	// into the RingBuffer, and returns status code, latency, and response body preview.
+	mux.HandleFunc("/api/relay-webhook", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			Method  string            `json:"method"`
+			Path    string            `json:"path"`
+			Headers map[string]string `json:"headers"`
+			Body    string            `json:"body"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024*1024)).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		if body.Method == "" {
+			body.Method = http.MethodPost
+		}
+		if body.Path == "" {
+			body.Path = "/webhook"
+		}
+		if !strings.HasPrefix(body.Path, "/") {
+			body.Path = "/" + body.Path
+		}
+		if body.Headers == nil {
+			body.Headers = map[string]string{"Content-Type": "application/json"}
+		}
+
+		record := &RequestRecord{
+			ID:          GenerateID(),
+			Timestamp:   time.Now(),
+			Method:      strings.ToUpper(body.Method),
+			Path:        body.Path,
+			URL:         body.Path,
+			Headers:     body.Headers,
+			RequestBody: body.Body,
+			BodyLength:  int64(len(body.Body)),
+		}
+		s.storage.Add(record)
+
+		resp, duration, err := ReplayRequest(record, s.localTargetAddr)
+		if err != nil {
+			record.StatusCode = http.StatusBadGateway
+			record.DurationMs = duration
+			record.ResponseBody = err.Error()
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"status":        "target_unreachable",
+				"id":            record.ID,
+				"status_code":   http.StatusBadGateway,
+				"duration_ms":   duration,
+				"response_body": err.Error(),
+				"note":          "Captured in RingBuffer. Start a local app on " + s.localTargetAddr + " to receive 200 OK.",
+			})
+			return
+		}
+		defer resp.Body.Close()
+
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		record.StatusCode = resp.StatusCode
+		record.DurationMs = duration
+		record.ResponseBody = string(respBytes)
+
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"status":        "ok",
+			"id":            record.ID,
+			"status_code":   resp.StatusCode,
+			"duration_ms":   duration,
+			"response_body": record.ResponseBody,
+		})
+	})
 }
