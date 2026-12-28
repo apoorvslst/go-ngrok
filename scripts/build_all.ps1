@@ -10,7 +10,7 @@ Write-Host "Building Go-Ngrok binaries for all platforms..." -ForegroundColor Cy
 
 New-Item -ItemType Directory -Force -Path "bin" | Out-Null
 
-$Version = "v1.0.0"
+$Version = "v1.0.1"
 $LdFlags = "-s -w -X github.com/apoorvslst/go-ngrok/cmd/client/cli.Version=$Version"
 
 # 1. Windows AMD64

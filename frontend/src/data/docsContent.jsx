@@ -97,8 +97,8 @@ export const DOC_PAGES = {
                   <td>Deploy one shared edge server on your own VPS and issue revocable API keys to teammates.</td>
                 </tr>
                 <tr>
-                  <td><strong>Raspberry Pi &amp; Home Lab</strong></td>
-                  <td>Access a web app, sensor dashboard, or Home Assistant running on a Raspberry Pi behind home Wi-Fi without opening router ports.</td>
+                  <td><strong>4G/5G Drones, Raspberry Pi &amp; Home Lab</strong></td>
+                  <td>Bypass mobile CGNAT and home Wi-Fi routers to reach dashboards, MJPEG/SSE camera feeds, and live WebSocket GPS telemetry behind a password-protected HTTPS link — with auto-reconnect and grace period on signal drops.</td>
                 </tr>
               </tbody>
             </table>
@@ -179,6 +179,11 @@ export const DOC_PAGES = {
             />
 
             <p className="doc-p">
+              <strong>Windows SmartScreen note:</strong> Unsigned open-source executables may trigger{' '}
+              <em>&ldquo;Windows protected your PC&rdquo;</em>. Click <strong>More info &rarr; Run anyway</strong>.
+            </p>
+
+            <p className="doc-p">
               Each release also includes <span className="code-inline">SHA256SUMS.txt</span> to verify file
               integrity. If you are on an older 32-bit device (for example <span className="code-inline">armv7l</span>{' '}
               from <span className="code-inline">uname -m</span>) or Intel Mac, build from source with{' '}
@@ -203,8 +208,12 @@ export const DOC_PAGES = {
             </ol>
             <CodeBlock
               label="run-on-your-linux-vm"
-              code={`$ chmod +x tunneld\n$ sudo setcap 'cap_net_bind_service=+ep' ./tunneld\n$ TUNNEL_DOMAIN="20.1.2.3.sslip.io" \\\n  TUNNEL_PUBLIC_ADDR=":80" \\\n  TUNNEL_STATIC_TOKEN="tun_live_your_key" \\\n  TUNNEL_ADMIN_TOKEN="your_admin_secret" \\\n  nohup ./tunneld > tunneld.log 2>&1 &`}
+              code={`# Quick HTTP-only test (use Docker Compose + Caddy for real wildcard HTTPS):\n$ chmod +x tunneld\n$ sudo setcap 'cap_net_bind_service=+ep' ./tunneld\n$ TUNNEL_DOMAIN="20.1.2.3.sslip.io" \\\n  TUNNEL_PUBLIC_ADDR=":80" \\\n  TUNNEL_STATIC_TOKEN="tun_live_your_key" \\\n  TUNNEL_ADMIN_TOKEN="your_admin_secret" \\\n  nohup ./tunneld > tunneld.log 2>&1 &`}
             />
+            <p className="doc-p">
+              For production HTTPS (required by React/Firebase apps, camera APIs, and COOP headers), deploy with{' '}
+              <span className="code-inline">docker compose up -d --build</span> using your domain + Caddy DNS-01.
+            </p>
           </>
         ),
       },
@@ -262,6 +271,17 @@ export const DOC_PAGES = {
               code={`# Require username and password before visitors see your app\n$ tunnel http 3000 --subdomain preview --basic-auth client:secret123\n\n# Encrypt the control tunnel with TLS 1.2+ on remote servers\n$ tunnel http 3000 --server vps.yourdomain.com:9000 --subdomain gaurav --tls`}
             />
 
+            <h3 className="doc-h3">4G/5G Drone / Raspberry Pi (CGNAT + Telemetry + Camera)</h3>
+            <p className="doc-p">
+              Mobile 4G/5G SIMs block inbound connections via CGNAT. GoRoK connects outbound from the Pi, keeps live
+              WebSocket GPS telemetry and MJPEG/SSE camera feeds streaming without buffering, and holds your URL during
+              brief signal drops (configurable via <span className="code-inline">TUNNEL_GRACE_PERIOD</span> on the server).
+            </p>
+            <CodeBlock
+              label="drone-raspberry-pi"
+              code={`# Download tunnel-linux-arm64 (64-bit Pi OS), then run:\n$ tunnel http 8080 \\\n  --server your-server.com:9000 \\\n  --token tun_live_drone1_key \\\n  --subdomain drone1 \\\n  --basic-auth control:strongpass\n\n# Add --tls once TUNNEL_TLS_CERT and TUNNEL_TLS_KEY are configured on :9000`}
+            />
+
             <h3 className="doc-h3">Inspecting &amp; Replaying Webhooks</h3>
             <p className="doc-p">
               While your tunnel is running, open <strong>Inspector &amp; Relay</strong> in the left sidebar. You can
@@ -283,7 +303,7 @@ export const DOC_PAGES = {
             </p>
             <CodeBlock
               label="/etc/systemd/system/gorok.service"
-              code={`[Unit]\nDescription=GoRoK Reverse Tunnel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=pi\nExecStart=/usr/local/bin/tunnel http 8080 --subdomain my-device --server your-server:9000 --tls\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target`}
+              code={`[Unit]\nDescription=GoRoK Reverse Tunnel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=pi\n# Add --tls only when your server configures TUNNEL_TLS_CERT & TUNNEL_TLS_KEY on :9000\nExecStart=/usr/local/bin/tunnel http 8080 --subdomain my-device --server your-server:9000\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target`}
             />
             <CodeBlock
               label="enable-service"
@@ -357,9 +377,10 @@ export const DOC_PAGES = {
         content: (
           <ul className="doc-ul">
             <li>
-              <strong>Wi-Fi Drop Protection (45s Grace Period):</strong> If your internet drops briefly, the server
-              holds your subdomain locked to your token for 45 seconds so nobody else can steal it while your CLI
-              reconnects automatically.
+              <strong>Signal Drop Protection (Configurable Grace Period):</strong> If Wi-Fi or 4G/5G drops briefly,
+              the server holds your subdomain locked to your token (default 45s; tune with{' '}
+              <span className="code-inline">TUNNEL_GRACE_PERIOD=2m</span> for drones) so nobody else can steal it while
+              your CLI reconnects automatically.
             </li>
             <li>
               <strong>Rate Limiting (HTTP 429):</strong> Stops traffic floods or buggy webhook loops from overwhelming
@@ -460,7 +481,7 @@ export const DOC_PAGES = {
             </p>
             <CodeBlock
               label="~/.tunnel.yaml"
-              code={`mode: self_hosted\nself_hosted:\n  server: 20.1.2.3:9000\n  token: tun_live_your_self_hosted_key\nmanaged:\n  server: edge.yourdomain.com:9000\n  token: tun_live_your_approved_key\n  username: gaurav`}
+              code={`# Flat key: value format (matches internal/config/file_config.go)\nmode: self_hosted\nserver: 20.1.2.3:9000\nauthtoken: tun_live_your_self_hosted_key\nusername: drone1\nmanaged_server: edge.yourdomain.com:9000\nmanaged_token: tun_live_your_approved_key\nmanaged_admin_url: https://admin.yourdomain.com`}
             />
           </>
         ),

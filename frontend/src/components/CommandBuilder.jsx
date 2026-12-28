@@ -11,14 +11,14 @@ const CHEATSHEET_TABS = [
   {
     id: 'secure',
     label: '2. Auth & TLS',
-    title: 'Security flags for demos and cloud VPS',
-    code: `# Protect your public URL with HTTP Basic Auth (constant-time check)\ntunnel http 3000 --subdomain demo --basic-auth client:secret123\n\n# Connect to remote VPS over encrypted TLS 1.2+ control plane\ntunnel http 3000 --server vps.yourdomain.com:9000 --subdomain gaurav --tls\n\n# Use a custom local inspector port\ntunnel http 3000 --inspector 4041`,
+    title: 'Security flags for demos, drones, and cloud VPS',
+    code: `# Protect your public URL with HTTP Basic Auth (constant-time check)\ntunnel http 3000 --subdomain demo --basic-auth client:secret123\n\n# 4G/5G Drone / Raspberry Pi (add --tls once server certs are mounted on :9000)\ntunnel http 8080 --server vps.yourdomain.com:9000 --subdomain drone1 --basic-auth control:secret123\n\n# Connect to remote VPS over encrypted TLS 1.2+ control plane\ntunnel http 3000 --server vps.yourdomain.com:9000 --subdomain gaurav --tls\n\n# Use a custom local inspector port\ntunnel http 3000 --inspector 4041`,
   },
   {
     id: 'server',
     label: '3. Run Server (VPS)',
-    title: 'Deploy tunneld on a Linux VM (Azure Student / Oracle / DigitalOcean)',
-    code: `# Upload the compiled tunneld Linux binary to your VM, then run:\nchmod +x tunneld\nsudo setcap 'cap_net_bind_service=+ep' ./tunneld\n\nTUNNEL_DOMAIN="20.1.2.3.sslip.io" \\\nTUNNEL_PUBLIC_ADDR=":80" \\\nTUNNEL_STATIC_TOKEN="<YOUR_RANDOM_TOKEN>" \\\nTUNNEL_ADMIN_TOKEN="<YOUR_ADMIN_SECRET>" \\\nnohup ./tunneld > tunneld.log 2>&1 &`,
+    title: 'Quick HTTP-only server test on a Linux VM (use Docker Compose + Caddy for HTTPS)',
+    code: `# Upload the compiled tunneld Linux binary to your VM, then run:\nchmod +x tunneld\nsudo setcap 'cap_net_bind_service=+ep' ./tunneld\n\n# Note: :80 plain HTTP is for quick testing; use tab 4 (Docker Stack) for wildcard HTTPS.\nTUNNEL_DOMAIN="20.1.2.3.sslip.io" \\\nTUNNEL_PUBLIC_ADDR=":80" \\\nTUNNEL_STATIC_TOKEN="<YOUR_RANDOM_TOKEN>" \\\nTUNNEL_ADMIN_TOKEN="<YOUR_ADMIN_SECRET>" \\\nnohup ./tunneld > tunneld.log 2>&1 &`,
   },
   {
     id: 'docker',
@@ -96,18 +96,21 @@ export default function CommandBuilder({ mode, modeState }) {
         <div className="box">
           <div className="chip-row">
             {[
-              { label: 'Node / Express (:3000)', p: '3000', host: false },
-              { label: 'Vite / React (:5173)', p: '5173', host: true },
-              { label: 'Next.js (:3000)', p: '3000', host: true },
-              { label: 'Go / FastAPI (:8000)', p: '8000', host: false },
+              { label: 'Node / Express (:3000)', p: '3000', host: false, sub: '', auth: '' },
+              { label: 'Vite / React (:5173)', p: '5173', host: true, sub: '', auth: '' },
+              { label: 'Next.js (:3000)', p: '3000', host: true, sub: '', auth: '' },
+              { label: 'Go / FastAPI (:8000)', p: '8000', host: false, sub: '', auth: '' },
+              { label: 'Drone / Raspberry Pi (:8080)', p: '8080', host: false, sub: 'drone1', auth: 'control:secret123' },
             ].map((preset) => (
               <button
                 key={preset.label}
                 type="button"
-                className={`chip ${port === preset.p && rewriteHost === preset.host ? 'active' : ''}`}
+                className={`chip ${port === preset.p && rewriteHost === preset.host && (preset.sub ? subdomain === preset.sub : true) ? 'active' : ''}`}
                 onClick={() => {
                   setPort(preset.p);
                   setRewriteHost(preset.host);
+                  if (preset.sub) setSubdomain(preset.sub);
+                  if (preset.auth && !basicAuth.trim()) setBasicAuth(preset.auth);
                 }}
               >
                 {preset.label}
